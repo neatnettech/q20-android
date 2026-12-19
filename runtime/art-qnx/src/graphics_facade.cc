@@ -43,6 +43,7 @@
 #include <time.h>
 
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -1490,52 +1491,102 @@ JNINativeMethod gCanvasMethods[] = {
   { "native_drawTextRun", "(JLjava/lang/String;IIIIFFZJJ)V", reinterpret_cast<void*>(Canvas_drawTextRun_String) },
 };
 
-// ---- Surface: the window buffer behind lockCanvas ----
+// ---- Surface: per-window buffers + the composite (NOD-31 phase 3) ----
 
-raster::Surface gLocked;        // what the canvas is pointed at right now
-std::vector<uint8_t> gFallback; // used when Screen gives us no window
-bool gPostable;
+// Each window's Surface handle owns a panel-sized heap buffer; the decor
+// always draws at 0,0 of its own canvas. The window's size comes from the
+// dirty rect ViewRootImpl.drawSoftware passes to lockCanvas (the decor
+// bounds), and a window smaller than the panel centers on it - the same rule
+// the fake relayout applies to its frame, so Java hit-testing and the
+// composite agree on where each window is.
+struct WinBuf {
+  std::vector<uint8_t> px;
+  int x = 0, y = 0, w = 720, h = 720;
+};
+static std::map<jlong, WinBuf> gWinBufs;
+static int gPanel = 0;  // panel size (Q20_DRAW_SIZE or 720), set on first lock
 
-jlong Surface_lockCanvas(JNIEnv* env, jclass, jlong handle, jobject canvas, jobject /*dirty*/) {
+jlong Surface_lockCanvas(JNIEnv* env, jclass, jlong handle, jobject canvas, jobject dirty) {
   FCanvas* c = fcanvasAt(env->GetLongField(canvas, gCanvasNative));
-  raster::Surface s;
-  gPostable = q20screen::acquire(&s);
-  if (!gPostable) {
-    // No window to post (the open A7 compositor question). Draw into our own
-    // memory anyway so the pass is still verifiable: Q20_DRAW_PNG writes it
-    // out on post, which is the device evidence that does not need a
-    // compositor.
-    // Allocated once and cleared per frame: drawColor ignores CLEAR, so every
-    // frame must still start from zero (NOD-29: the per frame vector fill at
-    // -O0 cost more than some draws).
-    static int n = 0;
-    if (n == 0) {
-      const char* sz = getenv("Q20_DRAW_SIZE");
-      n = (sz != nullptr && sz[0] != '\0') ? atoi(sz) : 720;
-      gFallback.resize((size_t)n * n * 4);
-      ALOGI("no Screen window, drawing into a %dx%d heap surface", n, n);
-    }
-    memset(gFallback.data(), 0, gFallback.size());
-    s = raster::Surface{gFallback.data(), n, n, n * 4};
+  if (gPanel == 0) {
+    const char* sz = getenv("Q20_DRAW_SIZE");
+    gPanel = (sz != nullptr && sz[0] != '\0') ? atoi(sz) : 720;
   }
-  c->setSurface(s);
-  gLocked = s;
-  return handle != 0 ? handle : 1;  // echo it back: Surface warns if they differ
+  const jlong h = handle != 0 ? handle : 1;
+  WinBuf& b = gWinBufs[h];
+  if (b.px.empty()) {
+    b.px.resize((size_t)gPanel * gPanel * 4);
+    memset(b.px.data(), 0, b.px.size());
+    // The FIRST lock's dirty rect is the full window (the first traversal
+    // always full-redraws); later dirty rects are invalidation regions and
+    // must not change the window's size or position.
+    if (dirty != nullptr) {
+      b.w = env->GetIntField(dirty, gRect.right) - env->GetIntField(dirty, gRect.left);
+      b.h = env->GetIntField(dirty, gRect.bottom) - env->GetIntField(dirty, gRect.top);
+      b.x = (gPanel - b.w) / 2;
+      b.y = (gPanel - b.h) / 2;
+    }
+  }
+  // No per-lock clear: partial redraws draw only their clipped dirty region
+  // and the rest of the buffer must persist (the window's framebuffer).
+  c->setSurface(raster::Surface{b.px.data(), gPanel, gPanel, gPanel * 4});
+  return h;  // echo it back: Surface warns if they differ
+}
+
+// Composite every window in handle order (z order) into out. A window whose
+// frame is smaller than the panel dims the content beneath it first - the
+// WMS dim behind a dialog. Buffers are straight blits: the decor's own
+// alpha is already in its pixels, and full-panel windows fully cover.
+static void compositeInto(raster::Surface& out) {
+  bool dimmed = false;
+  for (const auto& kv : gWinBufs) {
+    const WinBuf& b = kv.second;
+    if (b.px.empty()) continue;
+    if (!dimmed && (b.w < out.w || b.h < out.h)) {
+      for (int y = 0; y < out.h; y++) {
+        uint8_t* row = out.px + (size_t)y * out.stride;
+        for (int x = 0; x < out.w; x++) {
+          uint8_t* p = row + (size_t)x * 4;
+          p[0] = (uint8_t)(p[0] * 102 / 255);  // 40% dim, like the WMS dim amount
+          p[1] = (uint8_t)(p[1] * 102 / 255);
+          p[2] = (uint8_t)(p[2] * 102 / 255);
+        }
+      }
+      dimmed = true;
+    }
+    const int w = std::min(b.w, out.w - b.x);
+    for (int y = 0; y < b.h; y++) {
+      const int dy = b.y + y;
+      if (dy < 0 || dy >= out.h || w <= 0) continue;
+      memcpy(out.px + (size_t)dy * out.stride + (size_t)b.x * 4,
+             b.px.data() + (size_t)y * (gPanel * 4), (size_t)w * 4);
+    }
+  }
 }
 
 void Surface_unlockCanvasAndPost(JNIEnv*, jclass, jlong, jobject) {
-  if (gPostable) q20screen::post();
+  raster::Surface s;
+  const bool postable = q20screen::acquire(&s);
+  static std::vector<uint8_t> scratch;  // headless composite target
+  if (!postable) {
+    if (gPanel == 0) gPanel = 720;
+    if (scratch.empty()) scratch.resize((size_t)gPanel * gPanel * 4);
+    memset(scratch.data(), 0, scratch.size());
+    s = raster::Surface{scratch.data(), gPanel, gPanel, gPanel * 4};
+  }
+  compositeInto(s);
+  if (postable) q20screen::post();
   const char* png = getenv("Q20_DRAW_PNG");
   if (png != nullptr && png[0] != '\0') {
-    ALOGI("write_png %s ok=%d", png, raster::write_png(png, gLocked));
+    ALOGI("write_png %s ok=%d", png, raster::write_png(png, s));
   }
-  // Q20_DRAW_RAW: the same frame as tightly packed w*h*4 RGBA8888 (stride
+  // Q20_DRAW_RAW: the composite as tightly packed w*h*4 RGBA8888 (stride
   // padding dropped), for the root compositor to post. A8: written as
   // <raw>.tmp + rename (atomic) and a <raw>.seq bump (content is the change
   // signal; QNX st_mtime granularity is too coarse for a 30Hz watch), so the
   // resident compositor (FACADE_WATCH=1) never reads a half-written frame.
   const char* raw = getenv("Q20_DRAW_RAW");
-  if (raw != nullptr && raw[0] != '\0' && gLocked.px != nullptr) {
+  if (raw != nullptr && raw[0] != '\0' && s.px != nullptr) {
     /* A8: direct write, then bump <raw>.seq AFTER the close - the seq is the
      * publish signal, so the compositor can never see a torn frame. No
      * tmp+rename: C rename() fails on this QNX (facade_compositor.c found 32
@@ -1546,10 +1597,10 @@ void Surface_unlockCanvasAndPost(JNIEnv*, jclass, jlong, jobject) {
     if (f == nullptr) {
       ALOGE("Q20_DRAW_RAW fopen %s failed", raw);
     } else {
-      size_t rowBytes = (size_t)gLocked.w * 4;
+      size_t rowBytes = (size_t)s.w * 4;
       size_t wrote = 0;
-      for (int y = 0; y < gLocked.h; y++)
-        wrote += fwrite(gLocked.px + (size_t)y * gLocked.stride, 1, rowBytes, f);
+      for (int y = 0; y < s.h; y++)
+        wrote += fwrite(s.px + (size_t)y * s.stride, 1, rowBytes, f);
       fclose(f);
       static unsigned sSeq = 0;  // per-process; fine while each draw is a fresh launch
       char seqpath[512];
@@ -1560,13 +1611,17 @@ void Surface_unlockCanvasAndPost(JNIEnv*, jclass, jlong, jobject) {
         fclose(sf);
       }
       clock_gettime(CLOCK_MONOTONIC, &w1);
-      ALOGI("Q20_DRAW_RAW %s %dx%d wrote=%zu in %ld ms", raw, gLocked.w, gLocked.h, wrote,
+      ALOGI("Q20_DRAW_RAW %s %dx%d wrote=%zu in %ld ms", raw, s.w, s.h, wrote,
             (long)((w1.tv_sec - w0.tv_sec) * 1000 + (w1.tv_nsec - w0.tv_nsec) / 1000000));
     }
   }
 }
 
-// Called after every post, so it must tolerate being a no op.
+// No-op: the software path calls nativeRelease after EVERY post
+// (Surface.unlockSwCanvasAndPost) and the fake relayout re-assigns the
+// handle next traversal, so a real erase here would drop the buffer every
+// frame. Window removal erases via the fake session's remove handler, which
+// calls nativeRelease on the dying window's Surface itself.
 void Surface_release(JNIEnv*, jclass, jlong) {}
 jboolean Surface_isValid(JNIEnv*, jclass, jlong h) { return h != 0 ? JNI_TRUE : JNI_FALSE; }
 

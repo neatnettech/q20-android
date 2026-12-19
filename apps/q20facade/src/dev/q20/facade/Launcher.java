@@ -603,18 +603,42 @@ public final class Launcher {
                             int x = (SCREEN_PX - w) / 2, y = (SCREEN_PX - h) / 2;
                             rectSet(a[7], x, y, x + w, y + h);  // outFrame
                             for (int i = 8; i <= 12; i++) rectSet(a[i], 0, 0, 0, 0);
-                            if (a[14] != null) set(a[14], "mNativeObject", 1L);  // outSurface valid
                             // The window frame (not the 0,0-based decor bounds) is what
-                            // the router hit-tests; record it per decor via W.mViewAncestor.
+                            // the router hit-tests; record it per decor via W.mViewAncestor,
+                            // and give each window its own Surface handle so the native
+                            // composite keeps one buffer per window.
                             try {
                                 Object anc = get(a[0], "mViewAncestor");
                                 Object root = anc == null ? null : get(anc, "referent");
                                 Object decor = root == null ? null : get(root, "mView");
-                                if (decor != null) sWindowFrames.put((View) decor, new Rect(x, y, x + w, y + h));
+                                if (decor != null) {
+                                    sWindowFrames.put((View) decor, new Rect(x, y, x + w, y + h));
+                                    Long hdl = sWindowHandles.get((View) decor);
+                                    if (hdl == null) {
+                                        hdl = Long.valueOf(++sNextHandle);
+                                        sWindowHandles.put((View) decor, hdl);
+                                    }
+                                    if (a[14] != null) set(a[14], "mNativeObject", hdl);
+                                }
                             } catch (Exception ignored) { }
                             return 0;
                         }
                         if (n.equals("getDisplayFrame")) { rectSet(a[1], 0, 0, SCREEN_PX, SCREEN_PX); return null; }
+                        if (n.equals("remove")) {
+                            // The window dies: drop its buffer (the per-post
+                            // nativeRelease is a no-op, so this is the only
+                            // cleanup) via the dying root's Surface.
+                            try {
+                                Object anc = get(a[0], "mViewAncestor");
+                                Object root = anc == null ? null : get(anc, "referent");
+                                Object decor = root == null ? null : get(root, "mView");
+                                Object surf = root == null ? null : get(root, "mSurface");
+                                if (decor != null) sWindowFrames.remove((View) decor);
+                                Long hdl = decor == null ? null : sWindowHandles.remove((View) decor);
+                                if (surf != null && hdl != null) call(surf, "nativeRelease", hdl);
+                            } catch (Exception ignored) { }
+                            return null;
+                        }
                         return zero(m.getReturnType());
                     }
                 });
@@ -974,6 +998,10 @@ public final class Launcher {
     // sWindowFrames: each window's frame as the fake relayout reported it
     // (decor bounds stay 0,0-based; the frame is the hit-test shape).
     static final Map<View, Rect> sWindowFrames = new HashMap<View, Rect>();
+    // Per-window Surface handles: the native composite keeps one buffer per
+    // handle; a window smaller than the panel dims what's beneath it.
+    static final Map<View, Long> sWindowHandles = new HashMap<View, Long>();
+    static long sNextHandle = 0;
 
     static Object windowGlobal() throws Exception {
         return Class.forName("android.view.WindowManagerGlobal").getMethod("getInstance").invoke(null);
@@ -1102,7 +1130,7 @@ public final class Launcher {
                 } catch (Exception e) {
                     throw new RuntimeException(a, e);
                 }
-                sHandler.postDelayed(step[0], 60);  // let this step's posted events process, then the next
+                sHandler.postDelayed(step[0], 400);  // let this step's posted events (input, clicks, traversals) settle
             }
         };
         sHandler.post(step[0]);
