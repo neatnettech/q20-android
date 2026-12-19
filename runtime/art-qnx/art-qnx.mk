@@ -17,7 +17,7 @@ CORE_ROOT   ?= $(abspath ../../system/core)
 LIBNATIVE   ?= $(abspath ../../libnativehelper)
 SHIMS       ?= $(abspath ..)
 
-CXXFLAGS := -O0 -g -std=gnu++11 -fno-rtti -fno-exceptions -DNDEBUG \
+CXXFLAGS := -O2 -g -std=gnu++11 -fno-rtti -fno-exceptions -DNDEBUG \
   -DART_TARGET -DART_DEFAULT_GC_TYPE_IS_CMS -DIMT_SIZE=64 \
   -DART_BASE_ADDRESS=0x70000000 \
   -DART_BASE_ADDRESS_MIN_DELTA=-0x1000000 -DART_BASE_ADDRESS_MAX_DELTA=0x1000000 \
@@ -139,6 +139,7 @@ JAVACORE_OBJS += build/javacore/JNIHelp.o \
                  build/javacore/sendfile.o build/javacore/gcc_frame_stubs.o
 JAVACORE_OBJS += build/javacore/loglib_qnx.o build/javacore/android_runtime_stubs.o
 JAVACORE_OBJS += build/javacore/android_util_Log.o build/javacore/android_os_SystemClock.o
+JAVACORE_OBJS += build/javacore/android_util_EventLog.o  # Activity.onMenuItemSelected logs the pick
 JAVACORE_OBJS += build/javacore/String8.o build/javacore/SharedBuffer.o \
                  build/javacore/SystemClock.o build/javacore/Unicode.o build/javacore/VectorImpl.o \
                  build/javacore/String16.o build/javacore/Timers.o \
@@ -203,9 +204,44 @@ JAVACORE_OBJS += build/javacore/raster.o build/javacore/screen_window.o
 FWNATIVE ?= $(abspath ../../frameworks/native)
 JAVACORE_OBJS += build/javacore/android_view_MotionEvent.o build/javacore/android_view_VelocityTracker.o \
                  build/javacore/input/Input.o build/javacore/input/VelocityTracker.o
+# NOD-33 keyboard: the stock KeyEvent + KeyCharacterMap JNI over libinput's
+# KeyCharacterMap (libutils Tokenizer). A focused text field's TextKeyListener
+# loads a KCM through InputManager; the launcher serves a minimal FULL map
+# (built via a Parcel) through a fake input device, so key events reach it.
+JAVACORE_OBJS += build/javacore/android_view_KeyEvent.o build/javacore/android_view_KeyCharacterMap.o \
+                 build/javacore/input/KeyCharacterMap.o build/javacore/key_metastate.o build/javacore/Tokenizer.o
+# readFromParcel/writeToParcel on KeyCharacterMap and KeyEvent are behind
+# HAVE_ANDROID_OS; our Parcel is the real one, so turn them on.
+build/javacore/android_view_KeyEvent.o build/javacore/android_view_KeyCharacterMap.o build/javacore/input/KeyCharacterMap.o: JCFLAGS += -DHAVE_ANDROID_OS=1
 # A9 text: AndroidBidi (ICU ubidi), reached by any char at or above U+0590.
 JAVACORE_OBJS += build/javacore/android_text_AndroidBidi.o
 JAVACORE_EXTRA_LIBS += -L$(ICU_LIBS) -lscreen -Wl,-rpath,/base/usr/lib
+
+# NOD-22 persistence: the stock SQLite and CursorWindow JNI over the sysroot's
+# SQLite 3.7.9, plus external/sqlite/android (the LOCALIZED and UNICODE
+# collators every open registers; android-6.0.1_r81, gitignored):
+#   mkdir -p external/sqlite/android && curl -sL \
+#     "https://android.googlesource.com/platform/external/sqlite/+archive/android-6.0.1_r81/android.tar.gz" \
+#     | tar xz -C external/sqlite/android
+# compat/sqlite3_compat.h fills the 3.7.11+ gaps; src/sqlite_compat.cc shims
+# sqlite3_db_readonly.
+SQLITE_ANDROID ?= $(abspath ../../external/sqlite/android)
+JAVACORE_OBJS += build/javacore/androidfw/CursorWindow.o build/javacore/android_database_CursorWindow.o build/javacore/android_database_SQLiteConnection.o \
+                 build/javacore/android_database_SQLiteGlobal.o build/javacore/android_database_SQLiteDebug.o \
+                 build/javacore/android_database_SQLiteCommon.o build/javacore/sqlite_compat.o \
+                 build/javacore/sqlite/sqlite3_android.o build/javacore/sqlite/PhoneNumberUtils.o \
+                 build/javacore/sqlite/OldPhoneNumberUtils.o
+JCFLAGS += -I$(SQLITE_ANDROID)
+# Ahead of the ICU archives: the sysroot build references ICU regex.
+JAVACORE_EXTRA_LIBS := $(ICU_LIBS)/libsqlite3S.a $(JAVACORE_EXTRA_LIBS)
+build/javacore/android_database_SQLiteConnection.o build/javacore/android_database_SQLiteGlobal.o: JCFLAGS += -include $(abspath compat/sqlite3_compat.h)
+
+build/javacore/sqlite/%.o: $(SQLITE_ANDROID)/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(JCFLAGS) -c $< -o $@ 2> $@.err || { echo "FAILED: $<"; tail -12 $@.err; false; }
+
+# NOD-30: AOSP Skia behind the Canvas JNI (see skia.mk).
+include skia.mk
 
 build/javacore/input/%.o: $(FWNATIVE)/libs/input/%.cpp
 	@mkdir -p $(dir $@)
@@ -218,6 +254,11 @@ build/javacore/androidfw/%.o: $(FWBASE)/libs/androidfw/%.cpp
 build/javacore/%.o: src/%.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(JCFLAGS) -c $< -o $@ 2> $@.err || { echo "FAILED: $<"; tail -12 $@.err; false; }
+
+# The pixel path stays at -O2 even if CXXFLAGS drops back to -O0 for a
+# bisect: per pixel blends run for every live frame (NOD-29). The later -O2
+# wins over an earlier -O0.
+build/javacore/raster.o build/javacore/graphics_facade.o build/javacore/screen_window.o: JCFLAGS += -O2
 
 # libart.so supplies zlib, log and atrace symbols at runtime. Linking against it
 # with --no-undefined turns symbols that would only fail on the device into
@@ -294,7 +335,8 @@ build/javacore/gcc_frame_stubs.o: src/gcc_frame_stubs.cc
 	$(CXX) $(CXXFLAGS) -c $< -o $@ 2> $@.err || { echo "FAILED: $<"; tail -12 $@.err; false; }
 
 
-# The interpreter must be optimized even in this -O0 bring-up build: at -O0
+# The interpreter must stay optimized if CXXFLAGS ever drops back to -O0 (the
+# bring up build did until NOD-29; a bisect may again): at -O0
 # ExecuteGotoImpl gets a ~17KB stack frame per invocation, which overflows the
 # small stacks QNX actually grants threads (the request via
 # pthread_attr_setstacksize is capped around 1MB, observed 128KB for attached
@@ -422,6 +464,7 @@ stage: dalvikvm dex2oat libart.so libjavacore.so
 	cp ../../q20-runtime/sys.android/native/system/fonts/Roboto-Regular.ttf $(STAGE_DIR)/system/fonts/
 	cp ../../apps/q20prober/build/q20prober.apk ../../apps/q20facade/build/q20facade.jar $(STAGE_DIR)/
 	if [ -f ../../apps/calculator/build/calculator.apk ]; then cp ../../apps/calculator/build/calculator.apk $(STAGE_DIR)/; fi
+	if [ -f ../../apps/notepad/build/notepad.apk ]; then cp ../../apps/notepad/build/notepad.apk $(STAGE_DIR)/; fi
 	@echo "staged in $(STAGE_DIR); copy it to the device and run: sh run_core.sh all"
 
 # patch paths are repo relative (a/art/..., a/libcore/..., a/system/core/...);

@@ -42,17 +42,36 @@
  */
 #include <screen/screen.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <semaphore.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 
 #define P(...) do { printf(__VA_ARGS__); fflush(stdout); } while (0)
 
+/* Perf: monotonic ms. last_in_ms is when the newest touch was dequeued, so
+ * each redraw line can say how long after the input its frame was posted. */
+static double now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+static double last_in_ms = -1;
+static double read_ms, swz_ms, post_ms;
+
 static int envInt(const char* name, int fallback) {
   const char* v = getenv(name);
   return (v != NULL && v[0] != '\0') ? atoi(v) : fallback;
+}
+
+static const char* envStr(const char* name, const char* fallback) {
+  const char* v = getenv(name);
+  return (v != NULL && v[0] != '\0') ? v : fallback;
 }
 
 /* ---- A8 input: Screen pointer events -> an atomic input file ----
@@ -61,29 +80,48 @@ static int envInt(const char* name, int fallback) {
 #define MAX_INPUT_EVENTS 32
 typedef struct { char kind; int x; int y; } in_ev;  /* D down / M move / U up */
 static in_ev evq[MAX_INPUT_EVENTS];
-static int evn = 0;
-static int in_seq = 0;
+static int evn = 0;         /* events currently in the ring (<= MAX)        */
+static long ev_base = 0;    /* absolute count that has slid out of the ring */
+static long ev_total = 0;   /* absolute count ever enqueued = the seq value */
 
 static void publish_input(const char* framepath) {
-  /* Direct write + seq-bump-after-close (NOT tmp+rename: C rename() fails on
-   * /tmp here even though shell mv works - 32 lost publishes caught it).
-   * The reader must tolerate a torn last line; the seq tells it when done. */
+  /* The file holds the last <=32 events, each prefixed with its absolute
+   * 1-based index; the seq is the running total (ev_total). The reader keeps a
+   * cursor (last index consumed), so nothing is lost between its polls and
+   * nothing is replayed. The old code overwrote a bare delta and reset per
+   * publish: two seq bumps inside one 33ms poll dropped a quick tap's DOWN,
+   * leaving an orphan UP (NOD-26). Direct write + seq-bump-after-close (C
+   * rename() is unreliable here); the reader tolerates a torn last line because
+   * the seq is written only after this file is closed. */
   char ipath[520];
   snprintf(ipath, sizeof(ipath), "%s.input", framepath);
   FILE* f = fopen(ipath, "w");
   if (f == NULL) { P("publish fopen %s failed errno=%d\n", ipath, errno); return; }
-  int n = evn;
   for (int i = 0; i < evn; i++)
-    fprintf(f, "%c %d %d\n", evq[i].kind, evq[i].x, evq[i].y);
+    fprintf(f, "%ld %c %d %d\n", ev_base + i + 1, evq[i].kind, evq[i].x, evq[i].y);
   fclose(f);
-  evn = 0;  /* each publish is a DELTA since the last one - the app would
-             * otherwise replay the whole history on every seq bump (the
-             * multi-click bug: one tap fired 3 clicks). */
-  P("publish wrote %d events to %s\n", n, ipath);
+  P("publish %d events (total %ld) to %s\n", evn, ev_total, ipath);
   char sp[540];
   snprintf(sp, sizeof(sp), "%s.seq", ipath);
   FILE* s = fopen(sp, "w");
-  if (s != NULL) { fprintf(s, "%d\n", ++in_seq); fclose(s); }
+  if (s != NULL) { fprintf(s, "%ld\n", ev_total); fclose(s); }
+}
+
+/* Add one event to the ring: 'D'/'M'/'U' touches carry x,y; 'K' keys carry the
+ * sym and the QNX key flags. ev_total is the running count the reader cursors
+ * on, ev_base the count that has slid out of the 32-event window. */
+static void enqueue(char kind, int a, int b) {
+  if (evn < MAX_INPUT_EVENTS) {
+    evq[evn].kind = kind; evq[evn].x = a; evq[evn].y = b;
+    evn++;
+  } else {
+    memmove(evq, evq + 1, (MAX_INPUT_EVENTS - 1) * sizeof(in_ev));
+    evq[MAX_INPUT_EVENTS - 1].kind = kind;
+    evq[MAX_INPUT_EVENTS - 1].x = a;
+    evq[MAX_INPUT_EVENTS - 1].y = b;
+    ev_base++;
+  }
+  ev_total++;
 }
 
 static void pump_input(screen_context_t ctx, screen_event_t ev, const char* framepath) {
@@ -105,26 +143,45 @@ static void pump_input(screen_context_t ctx, screen_event_t ev, const char* fram
      * SCREEN_EVENT_POINTER - found empirically on the Q20). */
     if (type == 100 || type == 101 || type == 102) {
       int buttons = 0, pos[2] = {0, 0};
+      long long stamp = 0;
       screen_get_event_property_iv(ev, SCREEN_PROPERTY_BUTTONS, &buttons);
       screen_get_event_property_iv(ev, SCREEN_PROPERTY_POSITION, pos);
-      P("input touch type=%d buttons=%d pos=%d,%d\n", type, buttons, pos[0], pos[1]);
-      if (evn < MAX_INPUT_EVENTS) {
-        evq[evn].kind = (type == 100) ? 'D' : (type == 101) ? 'M' : 'U';
-        evq[evn].x = pos[0];
-        evq[evn].y = pos[1];
-        evn++;
-      } else {
-        /* ring: drop the oldest, keep the latest MAX - and ALWAYS publish
-         * (the old code stopped publishing once full: no new input ever
-         * reached the app again). */
-        memmove(evq, evq + 1, (MAX_INPUT_EVENTS - 1) * sizeof(in_ev));
-        evq[MAX_INPUT_EVENTS - 1].kind = (type == 100) ? 'D' : (type == 101) ? 'M' : 'U';
-        evq[MAX_INPUT_EVENTS - 1].x = pos[0];
-        evq[MAX_INPUT_EVENTS - 1].y = pos[1];
-      }
+      screen_get_event_property_llv(ev, SCREEN_PROPERTY_TIMESTAMP, &stamp);
+      last_in_ms = now_ms();
+      /* age: dequeue time minus the Screen event stamp, meaningful only if
+       * that stamp is CLOCK_MONOTONIC ns (unverified; a sane 0..40 says so) */
+      P("input touch type=%d buttons=%d pos=%d,%d age=%.1fms\n", type, buttons,
+        pos[0], pos[1], last_in_ms - stamp / 1e6);
+      enqueue((type == 100) ? 'D' : (type == 101) ? 'M' : 'U', pos[0], pos[1]);
+      publish_input(framepath);
+    } else if (type == SCREEN_EVENT_KEYBOARD) {
+      /* The Q20's physical keyboard. KEY_SYM is the unicode codepoint for a
+       * printable key or a 0xf0xx KEYCODE for a special one; KEY_FLAGS carries
+       * KEY_DOWN (0x1). The app maps sym->KeyEvent; forward both. Logged first
+       * so the Back/trackpad syms can be read off a real device (NOD-33). */
+      int sym = 0, flags = 0;
+      screen_get_event_property_iv(ev, SCREEN_PROPERTY_KEY_SYM, &sym);
+      screen_get_event_property_iv(ev, SCREEN_PROPERTY_KEY_FLAGS, &flags);
+      last_in_ms = now_ms();
+      P("input key sym=0x%x flags=0x%x\n", sym, flags);
+      enqueue('K', sym, flags);
       publish_input(framepath);
     } else {
-      P("input other type=%d\n", type);
+      /* NOD-33 debug: what the Q20 really sends. Dump the touch/keyboard
+       * properties so the real event codes can be read off this device.
+       * Type 15 = the optical trackpad (buttons=1 on click); its movement
+       * delta may be SOURCE_POSITION or JOG_COUNT, not POSITION. */
+      int b = 0, pos[2] = {0, 0}, src[2] = {0, 0}, jog = 0, iv = 0, wheel = 0, sym = 0, flags = 0;
+      screen_get_event_property_iv(ev, SCREEN_PROPERTY_BUTTONS, &b);
+      screen_get_event_property_iv(ev, SCREEN_PROPERTY_POSITION, pos);
+      screen_get_event_property_iv(ev, SCREEN_PROPERTY_SOURCE_POSITION, src);
+      screen_get_event_property_iv(ev, SCREEN_PROPERTY_JOG_COUNT, &jog);
+      screen_get_event_property_iv(ev, SCREEN_PROPERTY_INPUT_VALUE, &iv);
+      screen_get_event_property_iv(ev, SCREEN_PROPERTY_MOUSE_WHEEL, &wheel);
+      screen_get_event_property_iv(ev, SCREEN_PROPERTY_KEY_SYM, &sym);
+      screen_get_event_property_iv(ev, SCREEN_PROPERTY_KEY_FLAGS, &flags);
+      P("input other type=%d buttons=%d pos=%d,%d src=%d,%d jog=%d iv=%d wheel=%d sym=0x%x flags=0x%x\n",
+        type, b, pos[0], pos[1], src[0], src[1], jog, iv, wheel, sym, flags);
     }
   }
 }
@@ -136,26 +193,27 @@ static int show_frame(const char* path, int size, unsigned char* frame,
                       screen_window_t win, screen_context_t ctx) {
   const size_t rowBytes = (size_t)size * 4;
   const size_t want = rowBytes * (size_t)size;
+  double t0 = now_ms();
   FILE* f = fopen(path, "rb");
   if (f == NULL) return -1;
   size_t got = fread(frame, 1, want, f);
   fclose(f);
   if (got != want) return -2;
+  double t1 = now_ms();
+  /* The panel consumes BGRA. Since NOD-30 the frame producer (Skia, with the
+   * BGRA shift config in SkUserConfig) already writes BGRA, so this is a plain
+   * row copy. Before Skia the producer wrote RGBA and this swapped R/B per
+   * pixel; if a frame ever comes back hue-swapped, that config regressed. */
   for (int y = 0; y < size; y++) {
-    unsigned char* dst = (unsigned char*)ptr + (size_t)y * stride;
-    const unsigned char* src = frame + (size_t)y * rowBytes;
-    /* The panel consumes BGRA in practice (a pure-blue frame renders red):
-     * swap R/B per pixel. Found 2026-11-06 with a hue probe. */
-    for (int x = 0; x < size; x++) {
-      dst[x * 4 + 0] = src[x * 4 + 2];
-      dst[x * 4 + 1] = src[x * 4 + 1];
-      dst[x * 4 + 2] = src[x * 4 + 0];
-      dst[x * 4 + 3] = src[x * 4 + 3];
-    }
+    memcpy((unsigned char*)ptr + (size_t)y * stride, frame + (size_t)y * rowBytes, rowBytes);
   }
+  double t2 = now_ms();
   int rect[4] = {0, 0, size, size};
   int prc = screen_post_window(win, buf, 1, rect, 0);
   screen_flush_context(ctx, 0);
+  read_ms = t1 - t0;
+  swz_ms = t2 - t1;
+  post_ms = now_ms() - t2;
   return prc;
 }
 
@@ -202,8 +260,9 @@ int main(int argc, char** argv) {
   P("window ok\n");
 
   errno = 0;
-  P("CREATE group \"q20-facade\" rc=%d errno=%d\n",
-    screen_create_window_group(win, "q20-facade"), errno);
+  const char* group = envStr("FACADE_GROUP", "q20-facade");
+  P("CREATE group \"%s\" rc=%d errno=%d\n",
+    group, screen_create_window_group(win, group), errno);
 
   int fmt = SCREEN_FORMAT_RGBA8888;
   screen_set_window_property_iv(win, SCREEN_PROPERTY_FORMAT, &fmt);
@@ -252,7 +311,7 @@ int main(int argc, char** argv) {
   int ssize[2] = {size, size};
   screen_set_window_property_iv(win, SCREEN_PROPERTY_SOURCE_SIZE, ssize);
   screen_set_window_property_cv(win, SCREEN_PROPERTY_ID_STRING,
-                                strlen("q20-facade") + 1, "q20-facade");
+                                strlen(group) + 1, group);
 
   if (screen_create_window_buffers(win, 1) != 0) {
     P("create_window_buffers failed errno=%d (%s)\n", errno, strerror(errno));
@@ -268,10 +327,57 @@ int main(int argc, char** argv) {
   if (ptr == NULL || stride <= 0) { P("no cpu buffer\n"); return 4; }
 
   /* Initial frame: same failure semantics as the one-shot A7 mode. */
-  int src = show_frame(path, size, frame, ptr, stride, buf, win, ctx);
-  if (src == -1) { P("open %s failed errno=%d (%s)\n", path, errno, strerror(errno)); return 66; }
-  if (src == -2) { P("short read on %s\n", path); return 65; }
-  P("initial frame posted rc=%d\n", src);
+  int src = 0;
+  if (!envInt("FACADE_SHM", 0)) {
+    /* the shm mode has no initial file frame; the first sem_wait brings it */
+    src = show_frame(path, size, frame, ptr, stride, buf, win, ctx);
+    if (src == -1) { P("open %s failed errno=%d (%s)\n", path, errno, strerror(errno)); return 66; }
+    if (src == -2) { P("short read on %s\n", path); return 65; }
+    P("initial frame posted rc=%d\n", src);
+  }
+
+  if (envInt("FACADE_SHM", 0)) {
+    /* NOD-29: shm + semaphore transport. The app memcpy's the packed frame
+     * into the shm and posts the semaphore; the compositor waits instead of
+     * polling the seq file. Input stays file-based (the app's 16ms poll). */
+    const char* shmname = envStr("FACADE_SHM_NAME", "/q20frame");
+    const size_t shmsz = (size_t)size * size * 4;
+    int shfd = shm_open(shmname, O_CREAT | O_RDWR, 0666);
+    if (shfd < 0 || ftruncate(shfd, shmsz) != 0) {
+      P("shm_open %s failed errno=%d (%s)\n", shmname, errno, strerror(errno));
+      return 67;
+    }
+    fchmod(shfd, 0666);  /* the umask leaves 0640 and the devuser app cannot open it */
+    unsigned char* shm = (unsigned char*)mmap(NULL, shmsz, PROT_READ, MAP_SHARED, shfd, 0);
+    sem_t* rdy = sem_open("/q20frame_rdy", O_CREAT, 0666, 0);
+    chmod("/dev/sem/q20frame_rdy", 0666);  /* same for the named semaphore */
+    if (shm == MAP_FAILED || rdy == SEM_FAILED) {
+      P("shm mmap/sem failed errno=%d (%s)\n", errno, strerror(errno));
+      return 68;
+    }
+    P("shm watch %s (semaphore), slay to stop\n", shmname);
+    screen_event_t ev = 0;
+    screen_create_event(&ev);
+    for (;;) {
+      if (ev != 0) pump_input(ctx, ev, path);
+      /* sem_timedwait, not sem_wait: the input pump must keep running while
+       * the app is idle (no frames -> no sem posts -> the wait would starve
+       * the touch publish forever). */
+      struct timespec ts;
+      clock_gettime(CLOCK_REALTIME, &ts);
+      ts.tv_nsec += 10000000;
+      if (ts.tv_nsec >= 1000000000) { ts.tv_nsec -= 1000000000; ts.tv_sec++; }
+      if (sem_timedwait(rdy, &ts) != 0) continue;
+      const double t0 = now_ms();
+      for (int y = 0; y < size; y++)
+        memcpy((unsigned char*)ptr + (size_t)y * stride, shm + (size_t)y * shmsz / size, (size_t)size * 4);
+      int rect[4] = {0, 0, size, size};
+      int prc = screen_post_window(win, buf, 1, rect, 0);
+      screen_flush_context(ctx, 0);
+      P("shm redraw rc=%d post=%.1f in2post=%.0f ms\n", prc, now_ms() - t0,
+        last_in_ms < 0 ? -1 : now_ms() - last_in_ms);
+    }
+  }
 
   if (envInt("FACADE_WATCH", 0)) {
     /* A8 resident mode: poll <path>.seq (content, not mtime) and re-post on
@@ -291,9 +397,14 @@ int main(int argc, char** argv) {
       if (cur[0] != '\0' && strcmp(cur, last) != 0) {
         memcpy(last, cur, sizeof(last));
         int rc = show_frame(path, size, frame, ptr, stride, buf, win, ctx);
-        P("redraw rc=%d seq=%.32s\n", rc, cur);
+        /* in2post: newest touch dequeued -> this frame posted. The poll wait
+         * before the dequeue is not in it (see age on the input line). */
+        P("redraw rc=%d seq=%.32s read=%.1f swz=%.1f post=%.1f in2post=%.0f ms\n", rc,
+          cur, read_ms, swz_ms, post_ms, last_in_ms < 0 ? -1 : now_ms() - last_in_ms);
       }
-      usleep(33333);
+      /* ponytail: a 16 ms poll (NOD-29, was 33) wakes even when idle; a
+       * shared header with a blocking wait (NOD-28 stage X) replaces it. */
+      usleep(16000);
     }
   }
 

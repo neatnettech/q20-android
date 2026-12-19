@@ -43,8 +43,31 @@
 #include <time.h>
 
 #include <algorithm>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
+
+#include <fcntl.h>
+#include <semaphore.h>
+#include <sys/mman.h>
+
+// NOD-30: drawing is Skia now (CPU backend). The facade keeps its own Paint,
+// text metrics (FreeType) and StaticLayout; the Canvas natives below forward
+// onto an SkCanvas over the window buffer, building an SkPaint per draw.
+#include <androidfw/ResourceTypes.h>  // Res_png_9patch
+#include "GraphicsJNI.h"  // the stock Bitmap handle (getSkBitmap) and rect helpers
+#include "SkBitmap.h"
+#include "SkCanvas.h"
+#include "SkColor.h"
+#include "SkImageInfo.h"
+#include "SkInterpolator.h"
+#include "SkPaint.h"
+#include "SkTypeface.h"
+
+// NinePatchImpl.cpp (stock), global like its caller NinePatch.cpp declares it.
+extern void NinePatch_Draw(SkCanvas* canvas, const SkRect& bounds, const SkBitmap& bitmap,
+        const android::Res_png_9patch& chunk, const SkPaint* paint, SkRegion** outRegion);
 
 namespace {
 
@@ -244,6 +267,60 @@ jboolean Paint_hasShadowLayer(JNIEnv*, jclass, jlong h) { return paintAt(h)->sha
 // and nothing native draws, so only the stock return value (the new handle)
 // matters.
 jlong Paint_setHandle(JNIEnv*, jclass, jlong, jlong handle) { return handle; }
+
+// ---- Color (stock Shader.cpp registers these under android/graphics/Color) ----
+
+jint Color_HSVToColor(JNIEnv* env, jclass, jint alpha, jfloatArray hsvArray) {
+  jfloat* hsv = env->GetFloatArrayElements(hsvArray, NULL);
+  SkScalar hsv3[3] = { hsv[0], hsv[1], hsv[2] };
+  jint rgb = SkHSVToColor(hsv3) & 0xFFFFFF;
+  env->ReleaseFloatArrayElements(hsvArray, hsv, JNI_ABORT);
+  return (alpha << 24) | rgb;
+}
+void Color_RGBToHSV(JNIEnv* env, jclass, jint red, jint green, jint blue, jfloatArray hsvArray) {
+  SkScalar hsv3[3];
+  SkRGBToHSV(red, green, blue, hsv3);
+  jfloat* hsv = env->GetFloatArrayElements(hsvArray, NULL);
+  hsv[0] = SkScalarToFloat(hsv3[0]);
+  hsv[1] = SkScalarToFloat(hsv3[1]);
+  hsv[2] = SkScalarToFloat(hsv3[2]);
+  env->ReleaseFloatArrayElements(hsvArray, hsv, 0);
+}
+JNINativeMethod gColorMethods[] = {
+  { "nativeRGBToHSV", "(III[F)V", reinterpret_cast<void*>(Color_RGBToHSV) },
+  { "nativeHSVToColor", "(I[F)I", reinterpret_cast<void*>(Color_HSVToColor) },
+};
+
+// ---- Shaders ----
+// Every creation native returns a fresh handle; the facade's SkPaint build
+// ignores the shader, so gradients draw as plain color until CP2 wires the
+// real SkShader construction. Handles stay non-zero: Shader.finalize checks.
+jlong Shader_create(JNIEnv*, jclass) { return reinterpret_cast<jlong>(new int(0)); }
+void Shader_destroy(JNIEnv*, jclass, jlong h) { delete reinterpret_cast<int*>(h); }
+jlong Shader_setLocalMatrix(JNIEnv*, jclass, jlong h, jlong) { return h; }
+JNINativeMethod gShaderMethods[] = {
+  { "nativeDestructor", "(J)V", reinterpret_cast<void*>(Shader_destroy) },
+  { "nativeSetLocalMatrix", "(JJ)J", reinterpret_cast<void*>(Shader_setLocalMatrix) },
+};
+JNINativeMethod gBitmapShaderMethods[] = {
+  { "nativeCreate", "(Landroid/graphics/Bitmap;II)J", reinterpret_cast<void*>(Shader_create) },
+};
+JNINativeMethod gLinearGradientMethods[] = {
+  { "nativeCreate1", "(FFFF[I[FI)J", reinterpret_cast<void*>(Shader_create) },
+  { "nativeCreate2", "(FFFFIII)J", reinterpret_cast<void*>(Shader_create) },
+};
+JNINativeMethod gRadialGradientMethods[] = {
+  { "nativeCreate1", "(FFF[I[FI)J", reinterpret_cast<void*>(Shader_create) },
+  { "nativeCreate2", "(FFFIII)J", reinterpret_cast<void*>(Shader_create) },
+};
+JNINativeMethod gSweepGradientMethods[] = {
+  { "nativeCreate1", "(FF[I[F)J", reinterpret_cast<void*>(Shader_create) },
+  { "nativeCreate2", "(FFII)J", reinterpret_cast<void*>(Shader_create) },
+};
+JNINativeMethod gComposeShaderMethods[] = {
+  { "nativeCreate1", "(JJJ)J", reinterpret_cast<void*>(Shader_create) },
+  { "nativeCreate2", "(JJI)J", reinterpret_cast<void*>(Shader_create) },
+};
 
 jfloat Paint_ascent(JNIEnv* env, jobject o) {
   Metrics m;
@@ -579,6 +656,7 @@ JNINativeMethod gStaticLayoutMethods[] = {
 struct FPath {
   std::vector<char> verbs;   // 'M' 'L' 'Q' 'C' 'Z'
   std::vector<float> points; // x, y pairs: M and L one, Q two, C three
+  int fillType = 0;          // Path.FillType.WINDING, as a fresh SkPath
 };
 
 FPath* pathAt(jlong h) { return reinterpret_cast<FPath*>(h); }
@@ -605,6 +683,10 @@ void Path_cubicTo(JNIEnv*, jclass, jlong h, jfloat x1, jfloat y1, jfloat x2, jfl
   add(h, 'C', {x1, y1, x2, y2, x3, y3});
 }
 void Path_close(JNIEnv*, jclass, jlong h) { add(h, 'Z', {}); }
+// TextView.getUpdatedHighlightPath resets the Path and re-applies the fill
+// type (Path.reset(): getFillType -> native_reset -> setFillType).
+jint Path_getFillType(JNIEnv*, jclass, jlong h) { return pathAt(h)->fillType; }
+void Path_setFillType(JNIEnv*, jclass, jlong h, jint ft) { pathAt(h)->fillType = ft; }
 
 // Float triplets (length fraction, x, y), as stock Path.cpp. PathInterpolator
 // relies on exact endpoints and x never decreasing along a monotonic curve.
@@ -683,161 +765,16 @@ JNINativeMethod gPathMethods[] = {
   { "native_quadTo", "(JFFFF)V", reinterpret_cast<void*>(Path_quadTo) },
   { "native_cubicTo", "(JFFFFFF)V", reinterpret_cast<void*>(Path_cubicTo) },
   { "native_close", "(J)V", reinterpret_cast<void*>(Path_close) },
+  { "native_getFillType", "(J)I", reinterpret_cast<void*>(Path_getFillType) },
+  { "native_setFillType", "(JI)V", reinterpret_cast<void*>(Path_setFillType) },
   { "native_approximate", "(JF)[F", reinterpret_cast<void*>(Path_approximate) },
 };
 
 // ---- Matrix ----
 
-// Row major like android.graphics.Matrix values: x' = m[0]x + m[1]y + m[2].
-struct FMatrix { float m[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; };
-
-FMatrix* matrixAt(jlong h) { return reinterpret_cast<FMatrix*>(h); }
-
-FMatrix multiply(const FMatrix& a, const FMatrix& b) {
-  FMatrix r;
-  for (int i = 0; i < 3; i++) {
-    for (int j = 0; j < 3; j++) {
-      r.m[3 * i + j] = a.m[3 * i] * b.m[j] + a.m[3 * i + 1] * b.m[3 + j] + a.m[3 * i + 2] * b.m[6 + j];
-    }
-  }
-  return r;
-}
-FMatrix translate(float dx, float dy) { FMatrix t; t.m[2] = dx; t.m[5] = dy; return t; }
-FMatrix scale(float sx, float sy, float px, float py) {
-  FMatrix t;
-  t.m[0] = sx; t.m[4] = sy; t.m[2] = px - sx * px; t.m[5] = py - sy * py;
-  return t;
-}
-
-jlong Matrix_create(JNIEnv*, jclass, jlong src) {
-  return reinterpret_cast<jlong>(src != 0 ? new FMatrix(*matrixAt(src)) : new FMatrix());
-}
-void Matrix_finalizer(JNIEnv*, jclass, jlong h) { delete matrixAt(h); }
-jboolean Matrix_isIdentity(JNIEnv*, jclass, jlong h) {
-  static const FMatrix kIdentity;
-  return memcmp(matrixAt(h)->m, kIdentity.m, sizeof(kIdentity.m)) == 0;
-}
-jboolean Matrix_isAffine(JNIEnv*, jclass, jlong h) {
-  const float* m = matrixAt(h)->m;
-  return m[6] == 0 && m[7] == 0 && m[8] == 1;
-}
-void Matrix_reset(JNIEnv*, jclass, jlong h) { *matrixAt(h) = FMatrix(); }
-void Matrix_set(JNIEnv*, jclass, jlong h, jlong other) { *matrixAt(h) = *matrixAt(other); }
-void Matrix_setTranslate(JNIEnv*, jclass, jlong h, jfloat dx, jfloat dy) { *matrixAt(h) = translate(dx, dy); }
-void Matrix_setScale(JNIEnv*, jclass, jlong h, jfloat sx, jfloat sy) { *matrixAt(h) = scale(sx, sy, 0, 0); }
-void Matrix_setScaleAt(JNIEnv*, jclass, jlong h, jfloat sx, jfloat sy, jfloat px, jfloat py) {
-  *matrixAt(h) = scale(sx, sy, px, py);
-}
-void Matrix_setConcat(JNIEnv*, jclass, jlong h, jlong a, jlong b) { *matrixAt(h) = multiply(*matrixAt(a), *matrixAt(b)); }
-void Matrix_preConcat(JNIEnv*, jclass, jlong h, jlong o) { *matrixAt(h) = multiply(*matrixAt(h), *matrixAt(o)); }
-void Matrix_postConcat(JNIEnv*, jclass, jlong h, jlong o) { *matrixAt(h) = multiply(*matrixAt(o), *matrixAt(h)); }
-void Matrix_preTranslate(JNIEnv*, jclass, jlong h, jfloat dx, jfloat dy) { *matrixAt(h) = multiply(*matrixAt(h), translate(dx, dy)); }
-void Matrix_postTranslate(JNIEnv*, jclass, jlong h, jfloat dx, jfloat dy) { *matrixAt(h) = multiply(translate(dx, dy), *matrixAt(h)); }
-void Matrix_preScale(JNIEnv*, jclass, jlong h, jfloat sx, jfloat sy) { *matrixAt(h) = multiply(*matrixAt(h), scale(sx, sy, 0, 0)); }
-void Matrix_postScale(JNIEnv*, jclass, jlong h, jfloat sx, jfloat sy) { *matrixAt(h) = multiply(scale(sx, sy, 0, 0), *matrixAt(h)); }
-void Matrix_preScaleAt(JNIEnv*, jclass, jlong h, jfloat sx, jfloat sy, jfloat px, jfloat py) {
-  *matrixAt(h) = multiply(*matrixAt(h), scale(sx, sy, px, py));
-}
-void Matrix_postScaleAt(JNIEnv*, jclass, jlong h, jfloat sx, jfloat sy, jfloat px, jfloat py) {
-  *matrixAt(h) = multiply(scale(sx, sy, px, py), *matrixAt(h));
-}
-jboolean Matrix_invert(JNIEnv*, jclass, jlong h, jlong inverse) {
-  const float* m = matrixAt(h)->m;
-  double det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6])
-             + m[2] * (m[3] * m[7] - m[4] * m[6]);
-  if (det == 0) return false;
-  if (inverse == 0) return true;
-  float* r = matrixAt(inverse)->m;
-  float c[9] = {m[4] * m[8] - m[5] * m[7], m[2] * m[7] - m[1] * m[8], m[1] * m[5] - m[2] * m[4],
-                m[5] * m[6] - m[3] * m[8], m[0] * m[8] - m[2] * m[6], m[2] * m[3] - m[0] * m[5],
-                m[3] * m[7] - m[4] * m[6], m[1] * m[6] - m[0] * m[7], m[0] * m[4] - m[1] * m[3]};
-  for (int i = 0; i < 9; i++) r[i] = c[i] / det;
-  return true;
-}
-// isPts false maps vectors: no translation, affine part only.
-// The bounding box of the mapped corners (SkMatrix::mapRect); true while the
-// matrix keeps rects as rects (no rotation or skew).
-struct { jfieldID left, top, right, bottom; } gRectF;
-jboolean Matrix_rectStaysRect(JNIEnv*, jclass, jlong h) {
-  const float* m = matrixAt(h)->m;
-  return (m[1] == 0 && m[3] == 0) || (m[0] == 0 && m[4] == 0);
-}
-jboolean Matrix_mapRect(JNIEnv* env, jclass, jlong h, jobject dst, jobject src) {
-  const float* m = matrixAt(h)->m;
-  float xs[2] = {env->GetFloatField(src, gRectF.left), env->GetFloatField(src, gRectF.right)};
-  float ys[2] = {env->GetFloatField(src, gRectF.top), env->GetFloatField(src, gRectF.bottom)};
-  float l = 0, t = 0, r = 0, b = 0;
-  for (int i = 0; i < 4; i++) {
-    float x = xs[i & 1], y = ys[i >> 1], w = m[6] * x + m[7] * y + m[8];
-    if (w == 0) w = 1;
-    float mx = (m[0] * x + m[1] * y + m[2]) / w, my = (m[3] * x + m[4] * y + m[5]) / w;
-    l = i == 0 ? mx : std::min(l, mx);
-    r = i == 0 ? mx : std::max(r, mx);
-    t = i == 0 ? my : std::min(t, my);
-    b = i == 0 ? my : std::max(b, my);
-  }
-  env->SetFloatField(dst, gRectF.left, l);
-  env->SetFloatField(dst, gRectF.top, t);
-  env->SetFloatField(dst, gRectF.right, r);
-  env->SetFloatField(dst, gRectF.bottom, b);
-  return Matrix_rectStaysRect(env, nullptr, h);
-}
-void Matrix_mapPoints(JNIEnv* env, jclass, jlong h, jfloatArray dst, jint dstIndex, jfloatArray src,
-                      jint srcIndex, jint count, jboolean isPts) {
-  const float* m = matrixAt(h)->m;
-  std::vector<float> in(2 * count), out(2 * count);
-  env->GetFloatArrayRegion(src, srcIndex, 2 * count, in.data());
-  for (int i = 0; i < count; i++) {
-    float x = in[2 * i], y = in[2 * i + 1];
-    if (isPts) {
-      float w = m[6] * x + m[7] * y + m[8];
-      if (w == 0) w = 1;
-      out[2 * i] = (m[0] * x + m[1] * y + m[2]) / w;
-      out[2 * i + 1] = (m[3] * x + m[4] * y + m[5]) / w;
-    } else {
-      out[2 * i] = m[0] * x + m[1] * y;
-      out[2 * i + 1] = m[3] * x + m[4] * y;
-    }
-  }
-  env->SetFloatArrayRegion(dst, dstIndex, 2 * count, out.data());
-}
-void Matrix_getValues(JNIEnv* env, jclass, jlong h, jfloatArray values) {
-  env->SetFloatArrayRegion(values, 0, 9, matrixAt(h)->m);
-}
-void Matrix_setValues(JNIEnv* env, jclass, jlong h, jfloatArray values) {
-  env->GetFloatArrayRegion(values, 0, 9, matrixAt(h)->m);
-}
-jboolean Matrix_equals(JNIEnv*, jclass, jlong a, jlong b) {
-  return memcmp(matrixAt(a)->m, matrixAt(b)->m, sizeof(FMatrix::m)) == 0;
-}
-
-JNINativeMethod gMatrixMethods[] = {
-  { "native_create", "(J)J", reinterpret_cast<void*>(Matrix_create) },
-  { "finalizer", "(J)V", reinterpret_cast<void*>(Matrix_finalizer) },
-  { "native_isIdentity", "(J)Z", reinterpret_cast<void*>(Matrix_isIdentity) },
-  { "native_isAffine", "(J)Z", reinterpret_cast<void*>(Matrix_isAffine) },
-  { "native_rectStaysRect", "(J)Z", reinterpret_cast<void*>(Matrix_rectStaysRect) },
-  { "native_mapRect", "(JLandroid/graphics/RectF;Landroid/graphics/RectF;)Z", reinterpret_cast<void*>(Matrix_mapRect) },
-  { "native_reset", "(J)V", reinterpret_cast<void*>(Matrix_reset) },
-  { "native_set", "(JJ)V", reinterpret_cast<void*>(Matrix_set) },
-  { "native_setTranslate", "(JFF)V", reinterpret_cast<void*>(Matrix_setTranslate) },
-  { "native_setScale", "(JFF)V", reinterpret_cast<void*>(Matrix_setScale) },
-  { "native_setScale", "(JFFFF)V", reinterpret_cast<void*>(Matrix_setScaleAt) },
-  { "native_setConcat", "(JJJ)V", reinterpret_cast<void*>(Matrix_setConcat) },
-  { "native_preConcat", "(JJ)V", reinterpret_cast<void*>(Matrix_preConcat) },
-  { "native_postConcat", "(JJ)V", reinterpret_cast<void*>(Matrix_postConcat) },
-  { "native_preTranslate", "(JFF)V", reinterpret_cast<void*>(Matrix_preTranslate) },
-  { "native_postTranslate", "(JFF)V", reinterpret_cast<void*>(Matrix_postTranslate) },
-  { "native_preScale", "(JFF)V", reinterpret_cast<void*>(Matrix_preScale) },
-  { "native_postScale", "(JFF)V", reinterpret_cast<void*>(Matrix_postScale) },
-  { "native_preScale", "(JFFFF)V", reinterpret_cast<void*>(Matrix_preScaleAt) },
-  { "native_postScale", "(JFFFF)V", reinterpret_cast<void*>(Matrix_postScaleAt) },
-  { "native_invert", "(JJ)Z", reinterpret_cast<void*>(Matrix_invert) },
-  { "native_mapPoints", "(J[FI[FIIZ)V", reinterpret_cast<void*>(Matrix_mapPoints) },
-  { "native_getValues", "(J[F)V", reinterpret_cast<void*>(Matrix_getValues) },
-  { "native_setValues", "(J[F)V", reinterpret_cast<void*>(Matrix_setValues) },
-  { "native_equals", "(JJ)Z", reinterpret_cast<void*>(Matrix_equals) },
-};
+// The stock Matrix JNI (android/graphics/Matrix.cpp) owns the handle: an
+// SkMatrix*. Its fMat[9] comes first, which patch 0104's MotionEvent reads.
+SkMatrix* matrixAt(jlong h) { return reinterpret_cast<SkMatrix*>(h); }
 
 // ---- RenderNode ----
 
@@ -933,16 +870,18 @@ void nodeMatrix(const FNode* n, float* m) {
   m[3] = 0; m[4] = n->scaleY; m[5] = n->translationY + py - n->scaleY * py;
   m[6] = 0; m[7] = 0; m[8] = 1;
 }
-void RN_getTransformMatrix(JNIEnv*, jclass, jlong h, jlong matrix) { nodeMatrix(nodeAt(h), matrixAt(matrix)->m); }
+void RN_getTransformMatrix(JNIEnv*, jclass, jlong h, jlong matrix) {
+  float m[9];
+  nodeMatrix(nodeAt(h), m);
+  matrixAt(matrix)->set9(m);
+}
 void RN_getInverseTransformMatrix(JNIEnv*, jclass, jlong h, jlong matrix) {
   float m[9];
   nodeMatrix(nodeAt(h), m);
   // Scale and translate per axis; a zero scale (not invertible) maps to 1.
   float sx = m[0] != 0 ? 1 / m[0] : 1, sy = m[4] != 0 ? 1 / m[4] : 1;
-  float* inv = matrixAt(matrix)->m;
-  inv[0] = sx; inv[1] = 0; inv[2] = -m[2] * sx;
-  inv[3] = 0; inv[4] = sy; inv[5] = -m[5] * sy;
-  inv[6] = 0; inv[7] = 0; inv[8] = 1;
+  float inv[9] = {sx, 0, -m[2] * sx, 0, sy, -m[5] * sy, 0, 0, 1};
+  matrixAt(matrix)->set9(inv);
 }
 
 // Clip, outline, layer and projection state only matters to drawing: accept it.
@@ -1092,6 +1031,50 @@ JNINativeMethod gInterpolatorFactoryMethods[] = {
   { "createLutInterpolator", "([F)J", reinterpret_cast<void*>(Interp_lut) },
 };
 
+// ---- android.graphics.Interpolator ----
+
+// The stock android/graphics/Interpolator.cpp over SkInterpolator, minus its
+// AutoJavaFloatArray helper (lives in Graphics.cpp, which drags ashmem).
+// View's ScrollabilityCache builds one per scrolling view: the blend array
+// is null on the 3-arg setKeyFrame, so the JNI get calls are null-guarded.
+jlong Interp_gfx_ctor(JNIEnv*, jclass, jint valueCount, jint frameCount) {
+  return reinterpret_cast<jlong>(new SkInterpolator(valueCount, frameCount));
+}
+void Interp_gfx_dtor(JNIEnv*, jclass, jlong h) { delete reinterpret_cast<SkInterpolator*>(h); }
+void Interp_gfx_reset(JNIEnv*, jclass, jlong h, jint vc, jint fc) {
+  reinterpret_cast<SkInterpolator*>(h)->reset(vc, fc);
+}
+void Interp_gfx_setKeyFrame(JNIEnv* env, jclass, jlong h, jint index, jint msec,
+                            jfloatArray valueArray, jfloatArray blendArray) {
+  SkInterpolator* interp = reinterpret_cast<SkInterpolator*>(h);
+  float* values = env->GetFloatArrayElements(valueArray, NULL);
+  float* blend = blendArray != NULL ? env->GetFloatArrayElements(blendArray, NULL) : NULL;
+  interp->setKeyFrame(index, msec, values, blend);
+  env->ReleaseFloatArrayElements(valueArray, values, JNI_ABORT);
+  if (blend != NULL) env->ReleaseFloatArrayElements(blendArray, blend, JNI_ABORT);
+}
+void Interp_gfx_setRepeatMirror(JNIEnv*, jclass, jlong h, jfloat repeatCount, jboolean mirror) {
+  SkInterpolator* interp = reinterpret_cast<SkInterpolator*>(h);
+  if (repeatCount > 32000) repeatCount = 32000;
+  interp->setRepeatCount(repeatCount);
+  interp->setMirror(mirror != 0);
+}
+jint Interp_gfx_timeToValues(JNIEnv* env, jclass, jlong h, jint msec, jfloatArray valueArray) {
+  SkInterpolator* interp = reinterpret_cast<SkInterpolator*>(h);
+  float* values = valueArray != NULL ? env->GetFloatArrayElements(valueArray, NULL) : NULL;
+  SkInterpolatorBase::Result result = interp->timeToValues(msec, values);
+  if (values != NULL) env->ReleaseFloatArrayElements(valueArray, values, 0);
+  return static_cast<jint>(result);
+}
+JNINativeMethod gGraphicsInterpolatorMethods[] = {
+  { "nativeConstructor", "(II)J", reinterpret_cast<void*>(Interp_gfx_ctor) },
+  { "nativeDestructor", "(J)V", reinterpret_cast<void*>(Interp_gfx_dtor) },
+  { "nativeReset", "(JII)V", reinterpret_cast<void*>(Interp_gfx_reset) },
+  { "nativeSetKeyFrame", "(JII[F[F)V", reinterpret_cast<void*>(Interp_gfx_setKeyFrame) },
+  { "nativeSetRepeatMirror", "(JFZ)V", reinterpret_cast<void*>(Interp_gfx_setRepeatMirror) },
+  { "nativeTimeToValues", "(JI[F)I", reinterpret_cast<void*>(Interp_gfx_timeToValues) },
+};
+
 // ---- ColorFilter, EmojiFactory ----
 
 // A real handle so ColorFilter.finalize has something to free.
@@ -1155,117 +1138,195 @@ bool traceOn() {
 }
 #define DTRACE(...) do { if (traceOn()) ALOGI(__VA_ARGS__); } while (0)
 
-raster::Canvas* canvasAt(jlong h) { return reinterpret_cast<raster::Canvas*>(h); }
+// ---- Skia paint + typeface from the facade's Paint and font ----
 
-// Draw coordinates round like the engine's own; reject tests round outward so
-// a partially visible rect is never dropped.
-raster::Rect rectOf(jfloat l, jfloat t, jfloat r, jfloat b) {
-  return raster::Rect{(int)lroundf(l), (int)lroundf(t), (int)lroundf(r), (int)lroundf(b)};
+// Roboto as an SkTypeface, the same file face() reads for metrics, loaded
+// once. Null if it cannot load (text then draws nothing, loudly once).
+SkTypeface* skTypeface() {
+  static SkTypeface* t = nullptr;
+  static bool tried = false;
+  if (!tried) {
+    tried = true;
+    const char* root = getenv("ANDROID_ROOT");
+    std::string path = std::string(root ? root : "/system") + "/fonts/Roboto-Regular.ttf";
+    t = SkTypeface::CreateFromFile(path.c_str());
+    if (t == nullptr) ALOGE("SkTypeface cannot load %s, all text draws nothing", path.c_str());
+  }
+  return t;
 }
-raster::Rect outerRectOf(jfloat l, jfloat t, jfloat r, jfloat b) {
-  return raster::Rect{(int)floorf(l), (int)floorf(t), (int)ceilf(r), (int)ceilf(b)};
+
+// android.graphics.Paint style enum: 0 FILL, 1 STROKE, 2 FILL_AND_STROKE.
+SkPaint skPaintOf(const FPaint* p) {
+  SkPaint sp;
+  sp.setColor(static_cast<SkColor>(p->color));
+  sp.setAntiAlias((p->flags & kAntiAlias) != 0);
+  sp.setStyle(p->style == 1 ? SkPaint::kStroke_Style
+              : p->style == 2 ? SkPaint::kStrokeAndFill_Style : SkPaint::kFill_Style);
+  sp.setStrokeWidth(p->strokeWidth);
+  sp.setStrokeMiter(p->strokeMiter);
+  sp.setStrokeCap(static_cast<SkPaint::Cap>(p->cap));
+  sp.setStrokeJoin(static_cast<SkPaint::Join>(p->join));
+  return sp;
 }
+
+// Text paint: unhinted and linear so Skia's advances match the facade's
+// measure path (FT_LOAD_NO_SCALE advances scaled by size), and the drawn run
+// stays inside its measured box.
+SkPaint skTextPaintOf(const FPaint* p) {
+  SkPaint sp = skPaintOf(p);
+  sp.setAntiAlias(true);
+  sp.setTextSize(p->textSize);
+  sp.setTextScaleX(p->textScaleX);
+  sp.setTypeface(skTypeface());
+  sp.setTextEncoding(SkPaint::kUTF16_TextEncoding);
+  sp.setHinting(SkPaint::kNo_Hinting);
+  sp.setLinearText(true);
+  sp.setSubpixelText(true);
+  return sp;
+}
+
+
+// ---- Canvas: the facade's Canvas natives forwarded onto an SkCanvas ----
+//
+// The handle is an FCanvas. Surface.lockCanvas points it at the window buffer
+// (setSurface); every draw native builds an SkPaint from the facade's FPaint
+// and calls the SkCanvas. Scale, rotate, skew, round-rect corners, layer
+// alpha and rect clipping are all real now (the old raster engine had none).
+struct FCanvas {
+  SkBitmap bm;
+  std::unique_ptr<SkCanvas> canvas;  // over bm; rebuilt each lockCanvas
+  void setSurface(const raster::Surface& s) {
+    if (s.px == nullptr) { canvas.reset(); return; }
+    SkImageInfo info = SkImageInfo::Make(s.w, s.h, kN32_SkColorType, kPremul_SkAlphaType);
+    bm.installPixels(info, s.px, static_cast<size_t>(s.stride));
+    canvas.reset(new SkCanvas(bm));
+  }
+};
+FCanvas* fcanvasAt(jlong h) { return reinterpret_cast<FCanvas*>(h); }
+SkCanvas* skOf(jlong h) { return fcanvasAt(h)->canvas.get(); }
+
+SkRect ltrb(jfloat l, jfloat t, jfloat r, jfloat b) { return SkRect::MakeLTRB(l, t, r, b); }
 
 jlong Canvas_initRaster(JNIEnv*, jclass, jobject /*bitmap*/) {
-  // The no argument Canvas() passes null, which is the only case here: there
-  // is no Bitmap native layer. Surface.lockCanvas re-points this canvas at the
-  // window buffer, so it starts with an empty surface and draws nothing.
-  return reinterpret_cast<jlong>(new raster::Canvas(raster::Surface{}));
+  // Canvas() passes null here; Surface.lockCanvas points it at the window
+  // buffer before any draw. Until then skOf() is null and draws no-op.
+  return reinterpret_cast<jlong>(new FCanvas());
 }
-void Canvas_finalizer(JNIEnv*, jclass, jlong h) { delete canvasAt(h); }
+void Canvas_finalizer(JNIEnv*, jclass, jlong h) { delete fcanvasAt(h); }
 void Canvas_setBitmap(JNIEnv*, jclass, jlong, jobject) {}
 jboolean Canvas_isOpaque(JNIEnv*, jclass, jlong) { return JNI_TRUE; }
-jint Canvas_getWidth(JNIEnv*, jclass, jlong h) { return canvasAt(h)->width(); }
-jint Canvas_getHeight(JNIEnv*, jclass, jlong h) { return canvasAt(h)->height(); }
+jint Canvas_getWidth(JNIEnv*, jclass, jlong h) { SkCanvas* c = skOf(h); return c ? c->imageInfo().width() : 0; }
+jint Canvas_getHeight(JNIEnv*, jclass, jlong h) { SkCanvas* c = skOf(h); return c ? c->imageInfo().height() : 0; }
 
-jint Canvas_save(JNIEnv*, jclass, jlong h, jint) { return canvasAt(h)->save(); }
-jint Canvas_saveLayer(JNIEnv*, jclass, jlong h, jfloat, jfloat, jfloat, jfloat, jlong, jint) {
-  return canvasAt(h)->save();
+jint Canvas_save(JNIEnv*, jclass, jlong h, jint) { SkCanvas* c = skOf(h); return c ? c->save() : 0; }
+jint Canvas_saveLayer(JNIEnv*, jclass, jlong h, jfloat l, jfloat t, jfloat r, jfloat b, jlong, jint) {
+  SkCanvas* c = skOf(h);
+  if (c == nullptr) return 0;
+  SkRect rect = ltrb(l, t, r, b);
+  return c->saveLayer(&rect, nullptr);
 }
-jint Canvas_saveLayerAlpha(JNIEnv*, jclass, jlong h, jfloat, jfloat, jfloat, jfloat, jint, jint) {
-  return canvasAt(h)->save();
+jint Canvas_saveLayerAlpha(JNIEnv*, jclass, jlong h, jfloat l, jfloat t, jfloat r, jfloat b,
+                           jint alpha, jint) {
+  SkCanvas* c = skOf(h);
+  if (c == nullptr) return 0;
+  SkRect rect = ltrb(l, t, r, b);
+  return c->saveLayerAlpha(&rect, static_cast<U8CPU>(alpha));
 }
-void Canvas_restore(JNIEnv*, jclass, jlong h, jboolean) { canvasAt(h)->restore(); }
+void Canvas_restore(JNIEnv*, jclass, jlong h, jboolean) { SkCanvas* c = skOf(h); if (c) c->restore(); }
 void Canvas_restoreToCount(JNIEnv*, jclass, jlong h, jint count, jboolean) {
-  canvasAt(h)->restoreToCount(count);
+  SkCanvas* c = skOf(h);
+  if (c) c->restoreToCount(count);
 }
-jint Canvas_getSaveCount(JNIEnv*, jclass, jlong h) { return canvasAt(h)->saveCount(); }
-void Canvas_translate(JNIEnv*, jclass, jlong h, jfloat dx, jfloat dy) {
-  canvasAt(h)->translate(dx, dy);
-}
-
-// Accepted and ignored: no transform beyond translate in this engine.
-void Canvas_ignore_ff(JNIEnv*, jclass, jlong, jfloat, jfloat) {}
-void Canvas_ignore_f(JNIEnv*, jclass, jlong, jfloat) {}
-void Canvas_ignore_j(JNIEnv*, jclass, jlong, jlong) {}
-// A transformed view (an animation in flight) concats its matrix. ponytail:
-// the engine has no scale, so only the translation part applies and a
-// scaled view draws unscaled at its moved origin.
+jint Canvas_getSaveCount(JNIEnv*, jclass, jlong h) { SkCanvas* c = skOf(h); return c ? c->getSaveCount() : 1; }
+void Canvas_translate(JNIEnv*, jclass, jlong h, jfloat dx, jfloat dy) { SkCanvas* c = skOf(h); if (c) c->translate(dx, dy); }
+void Canvas_scale(JNIEnv*, jclass, jlong h, jfloat sx, jfloat sy) { SkCanvas* c = skOf(h); if (c) c->scale(sx, sy); }
+void Canvas_skew(JNIEnv*, jclass, jlong h, jfloat sx, jfloat sy) { SkCanvas* c = skOf(h); if (c) c->skew(sx, sy); }
+void Canvas_rotate(JNIEnv*, jclass, jlong h, jfloat deg) { SkCanvas* c = skOf(h); if (c) c->rotate(deg); }
 void Canvas_concat(JNIEnv*, jclass, jlong h, jlong matrix) {
-  const float* m = matrixAt(matrix)->m;
-  canvasAt(h)->translate(m[2], m[5]);
+  SkCanvas* c = skOf(h);
+  if (c && matrix) c->concat(*matrixAt(matrix));
 }
+void Canvas_setMatrix(JNIEnv*, jclass, jlong h, jlong matrix) {
+  SkCanvas* c = skOf(h);
+  if (c == nullptr) return;
+  c->setMatrix(matrix ? *matrixAt(matrix) : SkMatrix::I());
+}
+void Canvas_getCTM(JNIEnv*, jclass, jlong h, jlong matrix) {
+  SkCanvas* c = skOf(h);
+  if (c == nullptr || matrix == 0) return;
+  *matrixAt(matrix) = c->getTotalMatrix();
+}
+void Canvas_ignore_j(JNIEnv*, jclass, jlong, jlong) {}  // setDrawFilter: no filters
 
-jboolean Canvas_clipRect(JNIEnv*, jclass, jlong h, jfloat l, jfloat t, jfloat r, jfloat b, jint) {
-  return canvasAt(h)->clipRect(rectOf(l, t, r, b)) ? JNI_TRUE : JNI_FALSE;
+jboolean Canvas_clipRect(JNIEnv*, jclass, jlong h, jfloat l, jfloat t, jfloat r, jfloat b, jint op) {
+  SkCanvas* c = skOf(h);
+  if (c == nullptr) return JNI_FALSE;
+  // android.graphics.Region.Op and SkRegion::Op share the same order.
+  c->clipRect(ltrb(l, t, r, b), static_cast<SkRegion::Op>(op));
+  return c->isClipEmpty() ? JNI_FALSE : JNI_TRUE;
 }
-// Path and region clips leave the clip alone: reporting non empty is the safe
-// lie, since over drawing is visible and under drawing is a missing widget.
+// CP1: path and region clips are still no-ops (Path/Region handles are the
+// facade's, not SkPath/SkRegion yet; wired in CP2 with the stock Path natives).
+// Report non-empty: over-draw is visible, under-draw hides a widget.
 jboolean Canvas_clipHandle(JNIEnv*, jclass, jlong, jlong, jint) { return JNI_TRUE; }
 
 jboolean Canvas_getClipBounds(JNIEnv* env, jclass, jlong h, jobject bounds) {
-  const raster::Rect c = canvasAt(h)->localClip();
-  env->SetIntField(bounds, gRect.left, c.l);
-  env->SetIntField(bounds, gRect.top, c.t);
-  env->SetIntField(bounds, gRect.right, c.r);
-  env->SetIntField(bounds, gRect.bottom, c.b);
-  return c.empty() ? JNI_FALSE : JNI_TRUE;
+  SkCanvas* c = skOf(h);
+  SkRect r;
+  if (c == nullptr || !c->getClipBounds(&r)) {
+    env->SetIntField(bounds, gRect.left, 0);
+    env->SetIntField(bounds, gRect.top, 0);
+    env->SetIntField(bounds, gRect.right, 0);
+    env->SetIntField(bounds, gRect.bottom, 0);
+    return JNI_FALSE;
+  }
+  env->SetIntField(bounds, gRect.left, static_cast<int>(floorf(r.left())));
+  env->SetIntField(bounds, gRect.top, static_cast<int>(floorf(r.top())));
+  env->SetIntField(bounds, gRect.right, static_cast<int>(ceilf(r.right())));
+  env->SetIntField(bounds, gRect.bottom, static_cast<int>(ceilf(r.bottom())));
+  return JNI_TRUE;
 }
 
 jboolean Canvas_quickRejectRect(JNIEnv*, jclass, jlong h, jfloat l, jfloat t, jfloat r, jfloat b) {
-  return canvasAt(h)->localClip().intersect(outerRectOf(l, t, r, b)).empty() ? JNI_TRUE : JNI_FALSE;
+  SkCanvas* c = skOf(h);
+  return (c && c->quickReject(ltrb(l, t, r, b))) ? JNI_TRUE : JNI_FALSE;
 }
 jboolean Canvas_quickRejectPath(JNIEnv*, jclass, jlong, jlong) { return JNI_FALSE; }
 
 void Canvas_drawColor(JNIEnv*, jclass, jlong h, jint color, jint /*mode*/) {
-  const raster::Rect& c = canvasAt(h)->deviceClip();
-  DTRACE("drawColor #%08x clip %d,%d %dx%d", color, c.l, c.t, c.width(), c.height());
-  canvasAt(h)->drawColor(static_cast<uint32_t>(color));
+  SkCanvas* c = skOf(h);
+  if (c) c->drawColor(static_cast<SkColor>(color));
 }
 void Canvas_drawPaint(JNIEnv*, jclass, jlong h, jlong paint) {
-  canvasAt(h)->drawColor(paintAt(paint)->color);
+  SkCanvas* c = skOf(h);
+  if (c) c->drawPaint(skPaintOf(paintAt(paint)));
 }
 void Canvas_drawRect(JNIEnv*, jclass, jlong h, jfloat l, jfloat t, jfloat r, jfloat b, jlong paint) {
-  DTRACE("drawRect %.0f,%.0f %.0fx%.0f #%08x style=%d", l, t, r - l, b - t,
-         paintAt(paint)->color, paintAt(paint)->style);
-  canvasAt(h)->drawRect(rectOf(l, t, r, b), paintAt(paint)->color);
+  SkCanvas* c = skOf(h);
+  if (c) c->drawRect(ltrb(l, t, r, b), skPaintOf(paintAt(paint)));
 }
 void Canvas_drawRoundRect(JNIEnv*, jclass, jlong h, jfloat l, jfloat t, jfloat r, jfloat b,
-                          jfloat /*rx*/, jfloat /*ry*/, jlong paint) {
-  // ponytail: square corners. The Prober's Button is the stock Material shape
-  // at control_corner_material, 2dp, which does not read at 176x96; corner
-  // coverage is a loop in raster.cc the day a design needs it.
-  DTRACE("drawRoundRect %.0f,%.0f %.0fx%.0f #%08x", l, t, r - l, b - t, paintAt(paint)->color);
-  canvasAt(h)->drawRect(rectOf(l, t, r, b), paintAt(paint)->color);
+                          jfloat rx, jfloat ry, jlong paint) {
+  SkCanvas* c = skOf(h);
+  if (c) c->drawRoundRect(ltrb(l, t, r, b), rx, ry, skPaintOf(paintAt(paint)));
 }
-// Ripples (RippleDrawable's software path). ponytail: a stroke paint fills too.
 void Canvas_drawCircle(JNIEnv*, jclass, jlong h, jfloat cx, jfloat cy, jfloat radius, jlong paint) {
-  DTRACE("drawCircle %.0f,%.0f r=%.0f #%08x", cx, cy, radius, paintAt(paint)->color);
-  canvasAt(h)->drawCircle(cx, cy, radius, paintAt(paint)->color);
+  SkCanvas* c = skOf(h);
+  if (c) c->drawCircle(cx, cy, radius, skPaintOf(paintAt(paint)));
+}
+void Canvas_drawLine(JNIEnv*, jclass, jlong h, jfloat x0, jfloat y0, jfloat x1, jfloat y1, jlong paint) {
+  SkCanvas* c = skOf(h);
+  if (c) c->drawLine(x0, y0, x1, y1, skPaintOf(paintAt(paint)));
 }
 
-// One glyph run at a baseline origin. textScaleX and letterSpacing are in the
-// measure path but not here: both are default for every Prober run, and a
-// mismatch would show as text wider than its measured box.
-void drawRun(jlong canvas, const jchar* text, int start, int end, jfloat x, jfloat y, jlong paint) {
-  const FPaint* p = paintAt(paint);
-  std::vector<uint32_t> cps;
-  decodeUtf16(text, start, end, &cps);
-  DTRACE("drawRun %d glyphs at %.0f,%.0f #%08x size=%.1f first=U+%04X", (int)cps.size(), x, y,
-         p->color, p->textSize, cps.empty() ? 0 : cps[0]);
-  pthread_mutex_lock(&gFontLock);
-  canvasAt(canvas)->drawGlyphs(face(), cps.data(), (int)cps.size(), x, y, p->color, p->textSize);
-  pthread_mutex_unlock(&gFontLock);
+// A text run at a baseline origin, drawn straight from the UTF-16 units: Skia
+// shapes and advances through the same FreeType face the measure path uses, so
+// measure and draw agree. textScaleX and letterSpacing: scaleX is on the
+// paint; letterSpacing is default for every run the ports draw.
+void drawRun(jlong h, const jchar* text, int start, int end, jfloat x, jfloat y, jlong paint) {
+  SkCanvas* c = skOf(h);
+  if (c == nullptr || end <= start) return;
+  c->drawText(text + start, static_cast<size_t>(end - start) * 2, x, y, skTextPaintOf(paintAt(paint)));
 }
 
 void Canvas_drawText_C(JNIEnv* env, jclass, jlong h, jcharArray text, jint index, jint count,
@@ -1297,7 +1358,105 @@ void Canvas_drawTextRun_String(JNIEnv* env, jclass, jlong h, jstring text, jint 
   env->ReleaseStringChars(text, chars);
 }
 
+// ---- Bitmaps: the stock decode (Bitmap.cpp, BitmapFactory.cpp), drawn here ----
+//
+// The stock draws scale by canvasDensity/bitmapDensity and filter whenever the
+// densities differ; the same here, over the facade's paint.
+SkPaint bitmapPaintOf(jlong paint, bool filter) {
+  SkPaint sp = paint ? skPaintOf(paintAt(paint)) : SkPaint();
+  if (filter) sp.setFilterQuality(kLow_SkFilterQuality);
+  return sp;
+}
+
+void Canvas_drawBitmap(JNIEnv* env, jobject, jlong h, jobject jbitmap, jfloat left, jfloat top,
+                       jlong paint, jint canvasDensity, jint screenDensity, jint bitmapDensity) {
+  SkCanvas* c = skOf(h);
+  if (c == nullptr) return;
+  SkBitmap bm;
+  GraphicsJNI::getSkBitmap(env, jbitmap, &bm);
+  if (canvasDensity == bitmapDensity || canvasDensity == 0 || bitmapDensity == 0) {
+    SkPaint sp = bitmapPaintOf(paint, screenDensity != 0 && screenDensity != bitmapDensity);
+    c->drawBitmap(bm, left, top, &sp);
+    return;
+  }
+  SkPaint sp = bitmapPaintOf(paint, true);
+  c->save();
+  c->translate(left, top);
+  c->scale(canvasDensity / static_cast<float>(bitmapDensity), canvasDensity / static_cast<float>(bitmapDensity));
+  c->drawBitmap(bm, 0, 0, &sp);
+  c->restore();
+}
+void Canvas_drawBitmapRect(JNIEnv* env, jobject, jlong h, jobject jbitmap, jfloat sl, jfloat st,
+                           jfloat sr, jfloat sb, jfloat dl, jfloat dt, jfloat dr, jfloat db,
+                           jlong paint, jint screenDensity, jint bitmapDensity) {
+  SkCanvas* c = skOf(h);
+  if (c == nullptr) return;
+  SkBitmap bm;
+  GraphicsJNI::getSkBitmap(env, jbitmap, &bm);
+  SkPaint sp = bitmapPaintOf(paint, screenDensity != 0 && screenDensity != bitmapDensity);
+  SkRect src = ltrb(sl, st, sr, sb);
+  c->drawBitmapRectToRect(bm, &src, ltrb(dl, dt, dr, db), &sp);
+}
+void Canvas_drawBitmapMatrix(JNIEnv* env, jclass, jlong h, jobject jbitmap, jlong matrix, jlong paint) {
+  SkCanvas* c = skOf(h);
+  if (c == nullptr) return;
+  SkBitmap bm;
+  GraphicsJNI::getSkBitmap(env, jbitmap, &bm);
+  SkPaint sp = bitmapPaintOf(paint, false);
+  c->save();  // as hwui's SkiaCanvas: this Skia has no drawBitmapMatrix
+  c->concat(*matrixAt(matrix));
+  c->drawBitmap(bm, 0, 0, &sp);
+  c->restore();
+}
+
+// NinePatch.draw lands on the canvas handle, so the facade overrides the stock
+// glue (which reads an hwui Canvas and an android::Paint) with the same steps.
+void ninePatch(JNIEnv* env, jlong h, SkRect bounds, jobject jbitmap, jlong chunk, jlong paint,
+               jint destDensity, jint srcDensity) {
+  SkCanvas* c = skOf(h);
+  if (c == nullptr) return;
+  SkBitmap bm;
+  GraphicsJNI::getSkBitmap(env, jbitmap, &bm);
+  SkPaint sp = bitmapPaintOf(paint, false);
+  const android::Res_png_9patch& np = *reinterpret_cast<android::Res_png_9patch*>(chunk);
+  if (destDensity == srcDensity || destDensity == 0 || srcDensity == 0) {
+    NinePatch_Draw(c, bounds, bm, np, &sp, nullptr);
+    return;
+  }
+  float scale = destDensity / static_cast<float>(srcDensity);
+  c->save();
+  c->translate(bounds.fLeft, bounds.fTop);
+  c->scale(scale, scale);
+  NinePatch_Draw(c, SkRect::MakeWH(bounds.width() / scale, bounds.height() / scale), bm, np, &sp, nullptr);
+  c->restore();
+}
+void NinePatch_drawF(JNIEnv* env, jobject, jlong h, jobject rectF, jobject jbitmap, jlong chunk,
+                     jlong paint, jint destDensity, jint srcDensity) {
+  SkRect bounds;
+  GraphicsJNI::jrectf_to_rect(env, rectF, &bounds);
+  ninePatch(env, h, bounds, jbitmap, chunk, paint, destDensity, srcDensity);
+}
+void NinePatch_drawI(JNIEnv* env, jobject, jlong h, jobject rect, jobject jbitmap, jlong chunk,
+                     jlong paint, jint destDensity, jint srcDensity) {
+  SkRect bounds;
+  GraphicsJNI::jrect_to_rect(env, rect, &bounds);
+  ninePatch(env, h, bounds, jbitmap, chunk, paint, destDensity, srcDensity);
+}
+// Only a window compositor reads a drawable's transparent region; there is
+// none, and the facade's Region is a rect. Null means "no region".
+jlong NinePatch_getTransparentRegion(JNIEnv*, jobject, jobject, jlong, jobject) { return 0; }
+
+JNINativeMethod gNinePatchMethods[] = {
+  { "nativeDraw", "(JLandroid/graphics/RectF;Landroid/graphics/Bitmap;JJII)V", reinterpret_cast<void*>(NinePatch_drawF) },
+  { "nativeDraw", "(JLandroid/graphics/Rect;Landroid/graphics/Bitmap;JJII)V", reinterpret_cast<void*>(NinePatch_drawI) },
+  { "nativeGetTransparentRegion", "(Landroid/graphics/Bitmap;JLandroid/graphics/Rect;)J",
+    reinterpret_cast<void*>(NinePatch_getTransparentRegion) },
+};
+
 JNINativeMethod gCanvasMethods[] = {
+  { "native_drawBitmap", "(JLandroid/graphics/Bitmap;FFJIII)V", reinterpret_cast<void*>(Canvas_drawBitmap) },
+  { "native_drawBitmap", "(JLandroid/graphics/Bitmap;FFFFFFFFJII)V", reinterpret_cast<void*>(Canvas_drawBitmapRect) },
+  { "nativeDrawBitmapMatrix", "(JLandroid/graphics/Bitmap;JJ)V", reinterpret_cast<void*>(Canvas_drawBitmapMatrix) },
   { "initRaster", "(Landroid/graphics/Bitmap;)J", reinterpret_cast<void*>(Canvas_initRaster) },
   { "native_setBitmap", "(JLandroid/graphics/Bitmap;)V", reinterpret_cast<void*>(Canvas_setBitmap) },
   { "finalizer", "(J)V", reinterpret_cast<void*>(Canvas_finalizer) },
@@ -1311,12 +1470,12 @@ JNINativeMethod gCanvasMethods[] = {
   { "native_restoreToCount", "(JIZ)V", reinterpret_cast<void*>(Canvas_restoreToCount) },
   { "native_getSaveCount", "(J)I", reinterpret_cast<void*>(Canvas_getSaveCount) },
   { "native_translate", "(JFF)V", reinterpret_cast<void*>(Canvas_translate) },
-  { "native_scale", "(JFF)V", reinterpret_cast<void*>(Canvas_ignore_ff) },
-  { "native_skew", "(JFF)V", reinterpret_cast<void*>(Canvas_ignore_ff) },
-  { "native_rotate", "(JF)V", reinterpret_cast<void*>(Canvas_ignore_f) },
+  { "native_scale", "(JFF)V", reinterpret_cast<void*>(Canvas_scale) },
+  { "native_skew", "(JFF)V", reinterpret_cast<void*>(Canvas_skew) },
+  { "native_rotate", "(JF)V", reinterpret_cast<void*>(Canvas_rotate) },
   { "native_concat", "(JJ)V", reinterpret_cast<void*>(Canvas_concat) },
-  { "native_setMatrix", "(JJ)V", reinterpret_cast<void*>(Canvas_ignore_j) },
-  { "native_getCTM", "(JJ)V", reinterpret_cast<void*>(Canvas_ignore_j) },
+  { "native_setMatrix", "(JJ)V", reinterpret_cast<void*>(Canvas_setMatrix) },
+  { "native_getCTM", "(JJ)V", reinterpret_cast<void*>(Canvas_getCTM) },
   { "nativeSetDrawFilter", "(JJ)V", reinterpret_cast<void*>(Canvas_ignore_j) },
   { "native_clipRect", "(JFFFFI)Z", reinterpret_cast<void*>(Canvas_clipRect) },
   { "native_clipPath", "(JJI)Z", reinterpret_cast<void*>(Canvas_clipHandle) },
@@ -1327,6 +1486,7 @@ JNINativeMethod gCanvasMethods[] = {
   { "native_drawColor", "(JII)V", reinterpret_cast<void*>(Canvas_drawColor) },
   { "native_drawPaint", "(JJ)V", reinterpret_cast<void*>(Canvas_drawPaint) },
   { "native_drawRect", "(JFFFFJ)V", reinterpret_cast<void*>(Canvas_drawRect) },
+  { "native_drawLine", "(JFFFFJ)V", reinterpret_cast<void*>(Canvas_drawLine) },
   { "native_drawRoundRect", "(JFFFFFFJ)V", reinterpret_cast<void*>(Canvas_drawRoundRect) },
   { "native_drawCircle", "(JFFFJ)V", reinterpret_cast<void*>(Canvas_drawCircle) },
   { "native_drawText", "(J[CIIFFIJJ)V", reinterpret_cast<void*>(Canvas_drawText_C) },
@@ -1335,57 +1495,141 @@ JNINativeMethod gCanvasMethods[] = {
   { "native_drawTextRun", "(JLjava/lang/String;IIIIFFZJJ)V", reinterpret_cast<void*>(Canvas_drawTextRun_String) },
 };
 
-// ---- Surface: the window buffer behind lockCanvas ----
+// ---- Surface: per-window buffers + the composite (NOD-31 phase 3) ----
 
-raster::Surface gLocked;        // what the canvas is pointed at right now
-std::vector<uint8_t> gFallback; // used when Screen gives us no window
-bool gPostable;
+// Each window's Surface handle owns a panel-sized heap buffer; the decor
+// always draws at 0,0 of its own canvas. The window's size comes from the
+// dirty rect ViewRootImpl.drawSoftware passes to lockCanvas (the decor
+// bounds), and a window smaller than the panel centers on it - the same rule
+// the fake relayout applies to its frame, so Java hit-testing and the
+// composite agree on where each window is.
+struct WinBuf {
+  std::vector<uint8_t> px;
+  int x = 0, y = 0, w = 720, h = 720;
+};
+static std::map<jlong, WinBuf> gWinBufs;
+static int gPanel = 0;  // panel size (Q20_DRAW_SIZE or 720), set on first lock
 
-jlong Surface_lockCanvas(JNIEnv* env, jclass, jlong handle, jobject canvas, jobject /*dirty*/) {
-  raster::Canvas* c = canvasAt(env->GetLongField(canvas, gCanvasNative));
-  raster::Surface s;
-  gPostable = q20screen::acquire(&s);
-  if (!gPostable) {
-    // No window to post (the open A7 compositor question). Draw into our own
-    // memory anyway so the pass is still verifiable: Q20_DRAW_PNG writes it
-    // out on post, which is the device evidence that does not need a
-    // compositor.
+jlong Surface_lockCanvas(JNIEnv* env, jclass, jlong handle, jobject canvas, jobject dirty) {
+  FCanvas* c = fcanvasAt(env->GetLongField(canvas, gCanvasNative));
+  if (gPanel == 0) {
     const char* sz = getenv("Q20_DRAW_SIZE");
-    const int n = (sz != nullptr && sz[0] != '\0') ? atoi(sz) : 720;
-    gFallback.assign((size_t)n * n * 4, 0);
-    s = raster::Surface{gFallback.data(), n, n, n * 4};
-    ALOGI("no Screen window, drawing into a %dx%d heap surface", n, n);
+    gPanel = (sz != nullptr && sz[0] != '\0') ? atoi(sz) : 720;
   }
-  c->setSurface(s);
-  gLocked = s;
-  return handle != 0 ? handle : 1;  // echo it back: Surface warns if they differ
+  const jlong h = handle != 0 ? handle : 1;
+  WinBuf& b = gWinBufs[h];
+  if (b.px.empty()) {
+    b.px.resize((size_t)gPanel * gPanel * 4);
+    memset(b.px.data(), 0, b.px.size());
+    // The FIRST lock's dirty rect is the full window (the first traversal
+    // always full-redraws); later dirty rects are invalidation regions and
+    // must not change the window's size or position.
+    if (dirty != nullptr) {
+      b.w = env->GetIntField(dirty, gRect.right) - env->GetIntField(dirty, gRect.left);
+      b.h = env->GetIntField(dirty, gRect.bottom) - env->GetIntField(dirty, gRect.top);
+      b.x = (gPanel - b.w) / 2;
+      b.y = (gPanel - b.h) / 2;
+    }
+  }
+  // No per-lock clear: partial redraws draw only their clipped dirty region
+  // and the rest of the buffer must persist (the window's framebuffer).
+  c->setSurface(raster::Surface{b.px.data(), gPanel, gPanel, gPanel * 4});
+  return h;  // echo it back: Surface warns if they differ
+}
+
+// Composite every window in handle order (z order) into out. A window whose
+// frame is smaller than the panel dims the content beneath it first - the
+// WMS dim behind a dialog. Buffers are straight blits: the decor's own
+// alpha is already in its pixels, and full-panel windows fully cover.
+static void compositeInto(raster::Surface& out) {
+  bool dimmed = false;
+  for (const auto& kv : gWinBufs) {
+    const WinBuf& b = kv.second;
+    if (b.px.empty()) continue;
+    if (!dimmed && (b.w < out.w || b.h < out.h)) {
+      for (int y = 0; y < out.h; y++) {
+        uint8_t* row = out.px + (size_t)y * out.stride;
+        for (int x = 0; x < out.w; x++) {
+          uint8_t* p = row + (size_t)x * 4;
+          p[0] = (uint8_t)(p[0] * 102 / 255);  // 40% dim, like the WMS dim amount
+          p[1] = (uint8_t)(p[1] * 102 / 255);
+          p[2] = (uint8_t)(p[2] * 102 / 255);
+        }
+      }
+      dimmed = true;
+    }
+    const int w = std::min(b.w, out.w - b.x);
+    for (int y = 0; y < b.h; y++) {
+      const int dy = b.y + y;
+      if (dy < 0 || dy >= out.h || w <= 0) continue;
+      memcpy(out.px + (size_t)dy * out.stride + (size_t)b.x * 4,
+             b.px.data() + (size_t)y * (gPanel * 4), (size_t)w * 4);
+    }
+  }
 }
 
 void Surface_unlockCanvasAndPost(JNIEnv*, jclass, jlong, jobject) {
-  if (gPostable) q20screen::post();
+  // Composite into a PACKED buffer (stride = w*4) so the RAW/PNG write is a
+  // single fwrite: the row-by-row write of the strided screen buffer cost
+  // ~130ms per frame on QNX (NOD-29). The screen post gets a memcpy per row.
+  if (gPanel == 0) gPanel = 720;
+  static std::vector<uint8_t> packed;
+  if (packed.empty()) packed.resize((size_t)gPanel * gPanel * 4);
+  memset(packed.data(), 0, packed.size());
+  raster::Surface s{packed.data(), gPanel, gPanel, gPanel * 4};
+  compositeInto(s);
+  raster::Surface scr;
+  if (q20screen::acquire(&scr)) {
+    for (int y = 0; y < s.h; y++)
+      memcpy(scr.px + (size_t)y * scr.stride, s.px + (size_t)y * s.stride, (size_t)s.w * 4);
+    q20screen::post();
+  }
   const char* png = getenv("Q20_DRAW_PNG");
   if (png != nullptr && png[0] != '\0') {
-    ALOGI("write_png %s ok=%d", png, raster::write_png(png, gLocked));
+    ALOGI("write_png %s ok=%d", png, raster::write_png(png, s));
   }
-  // Q20_DRAW_RAW: the same frame as tightly packed w*h*4 RGBA8888 (stride
+  // NOD-29: Q20_SHM=1 replaces the frame file with a shm region + semaphore
+  // (the compositor's FACADE_SHM mode waits on it). The ~60-130ms file write
+  // per frame becomes a memcpy + sem_post; the file stays the fallback.
+  const char* shmEnv = getenv("Q20_SHM");
+  if (shmEnv != nullptr && shmEnv[0] != '\0' && s.px != nullptr) {
+    static int sShmFd = -1;
+    static void* sShm = MAP_FAILED;
+    static sem_t* sShmSem = SEM_FAILED;
+    if (sShmFd < 0) {
+      /* open-only: the root compositor (started first) creates both objects */
+      sShmFd = shm_open("/q20frame", O_RDWR, 0);
+      ALOGI("Q20_SHM shm_open fd=%d errno=%d", sShmFd, errno);
+      if (sShmFd >= 0) {
+        sShm = mmap(NULL, (size_t)gPanel * gPanel * 4, PROT_WRITE, MAP_SHARED, sShmFd, 0);
+        sShmSem = sem_open("/q20frame_rdy", 0);
+        ALOGI("Q20_SHM shm_open fd=%d mmap=%p sem=%p errno=%d", sShmFd, sShm, sShmSem, errno);
+      }
+    }
+    if (sShm != MAP_FAILED && sShmSem != SEM_FAILED) {
+      memcpy(sShm, s.px, (size_t)gPanel * gPanel * 4);
+      sem_post(sShmSem);
+    }
+  }
+  // Q20_DRAW_RAW: the composite as tightly packed w*h*4 RGBA8888 (stride
   // padding dropped), for the root compositor to post. A8: written as
   // <raw>.tmp + rename (atomic) and a <raw>.seq bump (content is the change
   // signal; QNX st_mtime granularity is too coarse for a 30Hz watch), so the
   // resident compositor (FACADE_WATCH=1) never reads a half-written frame.
   const char* raw = getenv("Q20_DRAW_RAW");
-  if (raw != nullptr && raw[0] != '\0' && gLocked.px != nullptr) {
+  if (raw != nullptr && raw[0] != '\0' && s.px != nullptr
+      && (shmEnv == nullptr || shmEnv[0] == '\0')) {
     /* A8: direct write, then bump <raw>.seq AFTER the close - the seq is the
      * publish signal, so the compositor can never see a torn frame. No
      * tmp+rename: C rename() fails on this QNX (facade_compositor.c found 32
      * silently lost publishes; the shell mv works, the syscall does not). */
+    struct timespec w0, w1;  // perf: the write cost, logged below
+    clock_gettime(CLOCK_MONOTONIC, &w0);
     FILE* f = fopen(raw, "wb");
     if (f == nullptr) {
       ALOGE("Q20_DRAW_RAW fopen %s failed", raw);
     } else {
-      size_t rowBytes = (size_t)gLocked.w * 4;
-      size_t wrote = 0;
-      for (int y = 0; y < gLocked.h; y++)
-        wrote += fwrite(gLocked.px + (size_t)y * gLocked.stride, 1, rowBytes, f);
+      size_t wrote = fwrite(s.px, 1, (size_t)s.w * s.h * 4, f);  // one packed write
       fclose(f);
       static unsigned sSeq = 0;  // per-process; fine while each draw is a fresh launch
       char seqpath[512];
@@ -1395,12 +1639,18 @@ void Surface_unlockCanvasAndPost(JNIEnv*, jclass, jlong, jobject) {
         fprintf(sf, "%u %llu\n", ++sSeq, (unsigned long long)time(NULL));
         fclose(sf);
       }
-      ALOGI("Q20_DRAW_RAW %s %dx%d wrote=%zu", raw, gLocked.w, gLocked.h, wrote);
+      clock_gettime(CLOCK_MONOTONIC, &w1);
+      ALOGI("Q20_DRAW_RAW %s %dx%d wrote=%zu in %ld ms", raw, s.w, s.h, wrote,
+            (long)((w1.tv_sec - w0.tv_sec) * 1000 + (w1.tv_nsec - w0.tv_nsec) / 1000000));
     }
   }
 }
 
-// Called after every post, so it must tolerate being a no op.
+// No-op: the software path calls nativeRelease after EVERY post
+// (Surface.unlockSwCanvasAndPost) and the fake relayout re-assigns the
+// handle next traversal, so a real erase here would drop the buffer every
+// frame. Window removal erases via the fake session's remove handler, which
+// calls nativeRelease on the dying window's Surface itself.
 void Surface_release(JNIEnv*, jclass, jlong) {}
 jboolean Surface_isValid(JNIEnv*, jclass, jlong h) { return h != 0 ? JNI_TRUE : JNI_FALSE; }
 
@@ -1586,6 +1836,34 @@ JNINativeMethod gRegionMethods[] = {
   { "translate", "(IILandroid/graphics/Region;)V", reinterpret_cast<void*>(Region_translate) },
 };
 
+// ---- NOD-31 phase 2: InputChannel/InputEventReceiver no-ops ----
+// The real setView path creates an InputChannel + WindowInputEventReceiver
+// unless INPUT_FEATURE_NO_INPUT_CHANNEL is set. In-process there is no binder
+// to marshal a channel fd through, so the natives are no-ops: nativeInit
+// returns a fake pointer so the Java receiver believes it is live. Events
+// arrive through the compositor file and the Launcher's input router instead
+// of the channel, so finishInputEvent is never reached either.
+static jlong InputEventReceiver_nativeInit(JNIEnv*, jclass, jobject, jobject, jobject) { return 1; }
+static void InputEventReceiver_nativeDispose(JNIEnv*, jclass, jlong) {}
+static void InputEventReceiver_nativeFinishInputEvent(JNIEnv*, jclass, jlong, jint, jboolean) {}
+static jboolean InputEventReceiver_nativeConsumeBatchedInputEvents(JNIEnv*, jclass, jlong, jlong) {
+  return JNI_FALSE;  // no channel events ever arrive; nothing to consume
+}
+static void InputChannel_nativeDispose(JNIEnv*, jclass, jboolean) {}
+
+JNINativeMethod gInputEventReceiverMethods[] = {
+  { "nativeInit",
+    "(Ljava/lang/ref/WeakReference;Landroid/view/InputChannel;Landroid/os/MessageQueue;)J",
+    reinterpret_cast<void*>(InputEventReceiver_nativeInit) },
+  { "nativeDispose", "(J)V", reinterpret_cast<void*>(InputEventReceiver_nativeDispose) },
+  { "nativeFinishInputEvent", "(JIZ)V", reinterpret_cast<void*>(InputEventReceiver_nativeFinishInputEvent) },
+  { "nativeConsumeBatchedInputEvents", "(JJ)Z",
+    reinterpret_cast<void*>(InputEventReceiver_nativeConsumeBatchedInputEvents) },
+};
+JNINativeMethod gInputChannelMethods[] = {
+  { "nativeDispose", "(Z)V", reinterpret_cast<void*>(InputChannel_nativeDispose) },
+};
+
 }  // namespace
 
 void register_qnx_graphics(JNIEnv* env) {
@@ -1610,24 +1888,27 @@ void register_qnx_graphics(JNIEnv* env) {
   gRect.top = env->GetFieldID(rect, "top", "I");
   gRect.right = env->GetFieldID(rect, "right", "I");
   gRect.bottom = env->GetFieldID(rect, "bottom", "I");
-  jclass rectF = env->FindClass("android/graphics/RectF");
-  gRectF.left = env->GetFieldID(rectF, "left", "F");
-  gRectF.top = env->GetFieldID(rectF, "top", "F");
-  gRectF.right = env->GetFieldID(rectF, "right", "F");
-  gRectF.bottom = env->GetFieldID(rectF, "bottom", "F");
   jclass lineBreaks = env->FindClass("android/text/StaticLayout$LineBreaks");
   gLineBreaks.breaks = env->GetFieldID(lineBreaks, "breaks", "[I");
   gLineBreaks.widths = env->GetFieldID(lineBreaks, "widths", "[F");
   gLineBreaks.flags = env->GetFieldID(lineBreaks, "flags", "[I");
   jniRegisterNativeMethods(env, "android/graphics/Paint", gPaintMethods, NELEM(gPaintMethods));
   jniRegisterNativeMethods(env, "android/text/StaticLayout", gStaticLayoutMethods, NELEM(gStaticLayoutMethods));
+  jniRegisterNativeMethods(env, "android/graphics/Interpolator", gGraphicsInterpolatorMethods, NELEM(gGraphicsInterpolatorMethods));
+  jniRegisterNativeMethods(env, "android/graphics/Color", gColorMethods, NELEM(gColorMethods));
+  jniRegisterNativeMethods(env, "android/graphics/Shader", gShaderMethods, NELEM(gShaderMethods));
+  jniRegisterNativeMethods(env, "android/graphics/BitmapShader", gBitmapShaderMethods, NELEM(gBitmapShaderMethods));
+  jniRegisterNativeMethods(env, "android/graphics/LinearGradient", gLinearGradientMethods, NELEM(gLinearGradientMethods));
+  jniRegisterNativeMethods(env, "android/graphics/RadialGradient", gRadialGradientMethods, NELEM(gRadialGradientMethods));
+  jniRegisterNativeMethods(env, "android/graphics/SweepGradient", gSweepGradientMethods, NELEM(gSweepGradientMethods));
+  jniRegisterNativeMethods(env, "android/graphics/ComposeShader", gComposeShaderMethods, NELEM(gComposeShaderMethods));
   gRegionNative = env->GetFieldID(env->FindClass("android/graphics/Region"), "mNativeRegion", "J");
   jniRegisterNativeMethods(env, "android/graphics/Region", gRegionMethods, NELEM(gRegionMethods));
   jniRegisterNativeMethods(env, "android/graphics/Paint", gPaintBoundsMethods, NELEM(gPaintBoundsMethods));
   jniRegisterNativeMethods(env, "android/graphics/Canvas", gCanvasMethods, NELEM(gCanvasMethods));
+  jniRegisterNativeMethods(env, "android/graphics/NinePatch", gNinePatchMethods, NELEM(gNinePatchMethods));
   jniRegisterNativeMethods(env, "android/view/Surface", gSurfaceMethods, NELEM(gSurfaceMethods));
   jniRegisterNativeMethods(env, "android/graphics/Path", gPathMethods, NELEM(gPathMethods));
-  jniRegisterNativeMethods(env, "android/graphics/Matrix", gMatrixMethods, NELEM(gMatrixMethods));
   jniRegisterNativeMethods(env, "android/view/RenderNode", gRenderNodeMethods, NELEM(gRenderNodeMethods));
   jniRegisterNativeMethods(env, "android/graphics/PorterDuffColorFilter", gPorterDuffColorFilterMethods,
                            NELEM(gPorterDuffColorFilterMethods));
@@ -1644,4 +1925,8 @@ void register_qnx_graphics(JNIEnv* env) {
   jniRegisterNativeMethods(env, "com/android/internal/view/animation/NativeInterpolatorFactoryHelper",
                            gInterpolatorFactoryMethods, NELEM(gInterpolatorFactoryMethods));
   jniRegisterNativeMethods(env, "android/emoji/EmojiFactory", gEmojiFactoryMethods, NELEM(gEmojiFactoryMethods));
+  jniRegisterNativeMethods(env, "android/view/InputEventReceiver", gInputEventReceiverMethods,
+                           NELEM(gInputEventReceiverMethods));
+  jniRegisterNativeMethods(env, "android/view/InputChannel", gInputChannelMethods,
+                           NELEM(gInputChannelMethods));
 }

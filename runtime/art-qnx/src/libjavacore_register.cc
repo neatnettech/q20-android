@@ -33,8 +33,13 @@ extern void register_java_lang_RealToString(JNIEnv*);
 extern void register_qnx_android_os(JNIEnv*);
 extern void register_qnx_graphics(JNIEnv*);
 extern void register_java_nio_ByteOrder(JNIEnv*);
+extern int register_android_graphics_Graphics(JNIEnv*);
+extern int register_android_graphics_Bitmap(JNIEnv*);
+extern int register_android_graphics_BitmapFactory(JNIEnv*);
+extern int register_android_graphics_NinePatch(JNIEnv*);
 namespace android {
 extern void register_android_util_Log(JNIEnv*);
+extern int register_android_util_EventLog(JNIEnv*);
 extern void register_android_os_Parcel(JNIEnv*);
 extern void register_android_os_SystemClock(JNIEnv*);
 extern int register_android_os_SystemProperties(JNIEnv*);
@@ -45,7 +50,14 @@ extern int register_android_os_MessageQueue(JNIEnv*);
 extern int register_android_animation_PropertyValuesHolder(JNIEnv*);
 extern int register_android_view_MotionEvent(JNIEnv*);
 extern int register_android_view_VelocityTracker(JNIEnv*);
+extern int register_android_view_KeyEvent(JNIEnv*);
+extern int register_android_view_KeyCharacterMap(JNIEnv*);
 extern int register_android_text_AndroidBidi(JNIEnv*);
+extern int register_android_graphics_Matrix(JNIEnv*);
+extern int register_android_database_CursorWindow(JNIEnv*);
+extern int register_android_database_SQLiteConnection(JNIEnv*);
+extern int register_android_database_SQLiteGlobal(JNIEnv*);
+extern int register_android_database_SQLiteDebug(JNIEnv*);
 }  // namespace android
 
 jint JNI_OnLoad(JavaVM* vm, void*) {
@@ -68,6 +80,7 @@ jint JNI_OnLoad(JavaVM* vm, void*) {
     register_java_util_regex_Pattern(env);
     register_java_util_regex_Matcher(env);
     android::register_android_util_Log(env);
+    android::register_android_util_EventLog(env);  // Activity.onMenuItemSelected
     android::register_android_os_Parcel(env);
     android::register_android_os_SystemClock(env);
     register_libcore_icu_ICU(env);
@@ -88,11 +101,27 @@ jint JNI_OnLoad(JavaVM* vm, void*) {
     android::register_android_os_MessageQueue(env);
     register_qnx_android_os(env);
     android::register_android_animation_PropertyValuesHolder(env);
+    // Stock bitmaps and matrices under the facade: decode (PNG, 9-patch),
+    // Bitmap, and the SkMatrix the facade Canvas concats. Ahead of the facade,
+    // whose NinePatch draws (on its own canvas handle) override the stock glue.
+    register_android_graphics_Graphics(env);
+    register_android_graphics_Bitmap(env);
+    register_android_graphics_BitmapFactory(env);
+    register_android_graphics_NinePatch(env);
+    android::register_android_graphics_Matrix(env);
     register_qnx_graphics(env);
     // A9 touch: real MotionEvent dispatch and VelocityTracker (ViewPager).
     android::register_android_view_MotionEvent(env);
     android::register_android_view_VelocityTracker(env);
+    // NOD-33: real key events for text fields (KCM via libinput).
+    android::register_android_view_KeyEvent(env);
+    android::register_android_view_KeyCharacterMap(env);
     // MeasuredText asks for bidi levels once a char is at or above U+0590.
     android::register_android_text_AndroidBidi(env);
+    // NOD-22: SQLiteDatabase and the cursors a ContentProvider hands back.
+    android::register_android_database_CursorWindow(env);
+    android::register_android_database_SQLiteConnection(env);
+    android::register_android_database_SQLiteGlobal(env);
+    android::register_android_database_SQLiteDebug(env);
     return JNI_VERSION_1_6;
 }

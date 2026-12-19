@@ -39,6 +39,7 @@ runtime/art-qnx/dex2oat
 apps/q20prober/build/
 apps/q20facade/build/
 apps/calculator/build/
+apps/notepad/build/
 runtime/qnx-shims/screen-probe
 runtime/qnx-shims/qconnDoor.bin
 frameworks/native/
@@ -50,8 +51,12 @@ runtime/art-qnx/src/raster_out.png
 runtime/qnx-shims/navigator_probe
 runtime/qnx-shims/screen_probe
 runtime/qnx-shims/facade_compositor
+runtime/qnx-shims/trackpad_probe
 
 # Door root-track research tooling (dual-use, kept local)
 runtime/qnx-shims/door/
 __pycache__/
 *.pyc
+
+# nod work tracking (local per-worktree sqlite db)
+.nod/

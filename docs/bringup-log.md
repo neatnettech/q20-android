@@ -852,3 +852,23 @@ VelocityTracker natives over libinput (patch 0104). The square panel gets the
 app's landscape layout through a build.prop knob, because the phone portrait
 one clips at 360x360 dp. Details:
 devices/classic/sessions/2026-11-06-a9-calculator.md.
+
+## NOD-31 W phase 1 + NOD-33 live keys (2026-12-19)
+
+The real ViewRootImpl window path ran on the Q20: `facade window` passes on
+the Prober (6/6) and the Calculator (2/2), AOT and -Xint, frames pulled back
+as PNGs and verified by pixel. Two blockers fixed: the fake IWindowSession's
+`addToDisplay` must return ADD_FLAG_APP_VISIBLE (setView feeds it into
+mAppVisible; getHostVisibility() reports GONE without it, so the traversal
+lays out but never draws and never reschedules), and `Activity.mDecor` must
+be set before makeVisible (stock does it in handleResumeActivity:3164, which
+the facade replaces). graphics_facade gained drawLine + Path get/setFillType.
+
+Live kiosk (navigator retired, compositor resident in the trusted
+ls-oom-adj.sh carrier): the Q20's Back key is sym 0xf232, Menu 0xf067,
+letters unicode. Real keys typed "hello hi hello" into a live NotePad note
+and Back saved it - the T5 exit minus the trackpad. The optical trackpad
+arrives as event type 15 (click = buttons=1) but its motion delta is not
+exposed on the WM context (POSITION/SOURCE_POSITION/JOG_COUNT/INPUT_VALUE/
+MOUSE_WHEEL all zero); an INPUT_PROVIDER-context probe is next. Full record:
+devices/classic/sessions/2026-12-19-nod31-window-nod33-keys.md.

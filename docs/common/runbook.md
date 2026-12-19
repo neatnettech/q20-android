@@ -96,6 +96,30 @@ q20ssh-root 'export PATH=...; /usr/sbin/sshd -p 2222 -o AllowUsers=devuser \
 The payload embeds the pubkey from `~/.q20/id_rsa_q20.pub`; edit
 `tools/root/ota_info_pps.sh` if your key differs.
 
+## Reconnecting after a reboot — the 2026-12-19 lessons
+
+1. **WiFi is the #1 gotcha.** After any boot the device does NOT auto-rejoin
+   WiFi until unlocked; `ping` is useless (ICMP dropped). The door (4455),
+   the devmode sshd (22) and the root sshd (2225) are all reachable over
+   WiFi once it is up — the door answers on the WiFi IP too, not just USB.
+2. **`shutdown -f` on QNX powers the device OFF** — it is not a reboot. Use
+   the BB10 power menu (hold power → Restart) for a clean reboot.
+3. The repo moved to the WD500 drive; a symlink keeps old hardcoded paths
+   alive: `ln -s /Volumes/WD500/github/q20-android /Users/piotrpestka/github/q20-android`
+   (`runtime/qnx-shims/door/qrun.sh` and `tools/flash/{flash_test.sh,resume_flash.py,qrun.sh}`
+   still carry the old path).
+4. chain.sh dies with exit 1 at the sz step (the switchzone drops dev-mode+
+   SSH mid-script — expected). Judge success by the payload log, not the
+   exit code: `/tmp/q20-rooted` + `/tmp/q20-payload.log` ("payload v8
+   finished") and port 2225 up.
+5. The sequencing gotcha, re-confirmed: after the chain, `/accounts/devuser/
+   q20final_dir` does NOT exist on a fresh flash. Unpack the bar there and
+   copy to `/var/android/q20final` (as root), or the next boot's install
+   fails and the chain never self-heals. The three jobs re-arm themselves
+   (payload step 3+4).
+6. Post-chain, re-toggle Development Mode on the device to restore the
+   devuser door channel (the sz dropped it).
+
 ## Gotchas (all burned us once)
 
 | Symptom | Cause | Fix |
