@@ -120,8 +120,8 @@ public final class Launcher {
                 activity(apk, activityClass);
                 draw();
             } else if (mode.equals("live")) {
+                sRealWindows = true;  // NOD-31: the live loop runs on real ViewRootImpls
                 activity(apk, activityClass);
-                draw();
                 live();
             } else if (mode.equals("tap")) {
                 activity(apk, activityClass);
@@ -925,6 +925,7 @@ public final class Launcher {
             sLogNextFrame |= kind == 2;
         }
         long t0 = SystemClock.uptimeMillis();
+        if (sRealWindows) return false;  // the windows redraw through their ViewRootImpls
         boolean laidOut = sDecor.isLayoutRequested();
         if (laidOut) layoutPass();
         if (laidOut || sDecor.isDirty()) {

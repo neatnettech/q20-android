@@ -66,6 +66,11 @@ static int envInt(const char* name, int fallback) {
   return (v != NULL && v[0] != '\0') ? atoi(v) : fallback;
 }
 
+static const char* envStr(const char* name, const char* fallback) {
+  const char* v = getenv(name);
+  return (v != NULL && v[0] != '\0') ? v : fallback;
+}
+
 /* ---- A8 input: Screen pointer events -> an atomic input file ----
  * The devuser app polls <frame>.input.seq and drains <frame>.input
  * (lines "D x y" / "U x y"). Bounded queue, rewritten per event. */
@@ -252,8 +257,9 @@ int main(int argc, char** argv) {
   P("window ok\n");
 
   errno = 0;
-  P("CREATE group \"q20-facade\" rc=%d errno=%d\n",
-    screen_create_window_group(win, "q20-facade"), errno);
+  const char* group = envStr("FACADE_GROUP", "q20-facade");
+  P("CREATE group \"%s\" rc=%d errno=%d\n",
+    group, screen_create_window_group(win, group), errno);
 
   int fmt = SCREEN_FORMAT_RGBA8888;
   screen_set_window_property_iv(win, SCREEN_PROPERTY_FORMAT, &fmt);
@@ -302,7 +308,7 @@ int main(int argc, char** argv) {
   int ssize[2] = {size, size};
   screen_set_window_property_iv(win, SCREEN_PROPERTY_SOURCE_SIZE, ssize);
   screen_set_window_property_cv(win, SCREEN_PROPERTY_ID_STRING,
-                                strlen("q20-facade") + 1, "q20-facade");
+                                strlen(group) + 1, group);
 
   if (screen_create_window_buffers(win, 1) != 0) {
     P("create_window_buffers failed errno=%d (%s)\n", errno, strerror(errno));
