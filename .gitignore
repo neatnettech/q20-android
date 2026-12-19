@@ -57,3 +57,6 @@ runtime/qnx-shims/trackpad_probe
 runtime/qnx-shims/door/
 __pycache__/
 *.pyc
+
+# nod work tracking (local per-worktree sqlite db)
+.nod/
