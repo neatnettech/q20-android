@@ -48,6 +48,10 @@
 #include <string>
 #include <vector>
 
+#include <fcntl.h>
+#include <semaphore.h>
+#include <sys/mman.h>
+
 // NOD-30: drawing is Skia now (CPU backend). The facade keeps its own Paint,
 // text metrics (FreeType) and StaticLayout; the Canvas natives below forward
 // onto an SkCanvas over the window buffer, building an SkPaint per draw.
@@ -1584,13 +1588,37 @@ void Surface_unlockCanvasAndPost(JNIEnv*, jclass, jlong, jobject) {
   if (png != nullptr && png[0] != '\0') {
     ALOGI("write_png %s ok=%d", png, raster::write_png(png, s));
   }
+  // NOD-29: Q20_SHM=1 replaces the frame file with a shm region + semaphore
+  // (the compositor's FACADE_SHM mode waits on it). The ~60-130ms file write
+  // per frame becomes a memcpy + sem_post; the file stays the fallback.
+  const char* shmEnv = getenv("Q20_SHM");
+  if (shmEnv != nullptr && shmEnv[0] != '\0' && s.px != nullptr) {
+    static int sShmFd = -1;
+    static void* sShm = MAP_FAILED;
+    static sem_t* sShmSem = SEM_FAILED;
+    if (sShmFd < 0) {
+      /* open-only: the root compositor (started first) creates both objects */
+      sShmFd = shm_open("/q20frame", O_RDWR, 0);
+      ALOGI("Q20_SHM shm_open fd=%d errno=%d", sShmFd, errno);
+      if (sShmFd >= 0) {
+        sShm = mmap(NULL, (size_t)gPanel * gPanel * 4, PROT_WRITE, MAP_SHARED, sShmFd, 0);
+        sShmSem = sem_open("/q20frame_rdy", 0);
+        ALOGI("Q20_SHM shm_open fd=%d mmap=%p sem=%p errno=%d", sShmFd, sShm, sShmSem, errno);
+      }
+    }
+    if (sShm != MAP_FAILED && sShmSem != SEM_FAILED) {
+      memcpy(sShm, s.px, (size_t)gPanel * gPanel * 4);
+      sem_post(sShmSem);
+    }
+  }
   // Q20_DRAW_RAW: the composite as tightly packed w*h*4 RGBA8888 (stride
   // padding dropped), for the root compositor to post. A8: written as
   // <raw>.tmp + rename (atomic) and a <raw>.seq bump (content is the change
   // signal; QNX st_mtime granularity is too coarse for a 30Hz watch), so the
   // resident compositor (FACADE_WATCH=1) never reads a half-written frame.
   const char* raw = getenv("Q20_DRAW_RAW");
-  if (raw != nullptr && raw[0] != '\0' && s.px != nullptr) {
+  if (raw != nullptr && raw[0] != '\0' && s.px != nullptr
+      && (shmEnv == nullptr || shmEnv[0] == '\0')) {
     /* A8: direct write, then bump <raw>.seq AFTER the close - the seq is the
      * publish signal, so the compositor can never see a torn frame. No
      * tmp+rename: C rename() fails on this QNX (facade_compositor.c found 32

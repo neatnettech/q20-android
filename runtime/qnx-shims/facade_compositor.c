@@ -42,11 +42,14 @@
  */
 #include <screen/screen.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <semaphore.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 
 #define P(...) do { printf(__VA_ARGS__); fflush(stdout); } while (0)
@@ -324,10 +327,57 @@ int main(int argc, char** argv) {
   if (ptr == NULL || stride <= 0) { P("no cpu buffer\n"); return 4; }
 
   /* Initial frame: same failure semantics as the one-shot A7 mode. */
-  int src = show_frame(path, size, frame, ptr, stride, buf, win, ctx);
-  if (src == -1) { P("open %s failed errno=%d (%s)\n", path, errno, strerror(errno)); return 66; }
-  if (src == -2) { P("short read on %s\n", path); return 65; }
-  P("initial frame posted rc=%d\n", src);
+  int src = 0;
+  if (!envInt("FACADE_SHM", 0)) {
+    /* the shm mode has no initial file frame; the first sem_wait brings it */
+    src = show_frame(path, size, frame, ptr, stride, buf, win, ctx);
+    if (src == -1) { P("open %s failed errno=%d (%s)\n", path, errno, strerror(errno)); return 66; }
+    if (src == -2) { P("short read on %s\n", path); return 65; }
+    P("initial frame posted rc=%d\n", src);
+  }
+
+  if (envInt("FACADE_SHM", 0)) {
+    /* NOD-29: shm + semaphore transport. The app memcpy's the packed frame
+     * into the shm and posts the semaphore; the compositor waits instead of
+     * polling the seq file. Input stays file-based (the app's 16ms poll). */
+    const char* shmname = envStr("FACADE_SHM_NAME", "/q20frame");
+    const size_t shmsz = (size_t)size * size * 4;
+    int shfd = shm_open(shmname, O_CREAT | O_RDWR, 0666);
+    if (shfd < 0 || ftruncate(shfd, shmsz) != 0) {
+      P("shm_open %s failed errno=%d (%s)\n", shmname, errno, strerror(errno));
+      return 67;
+    }
+    fchmod(shfd, 0666);  /* the umask leaves 0640 and the devuser app cannot open it */
+    unsigned char* shm = (unsigned char*)mmap(NULL, shmsz, PROT_READ, MAP_SHARED, shfd, 0);
+    sem_t* rdy = sem_open("/q20frame_rdy", O_CREAT, 0666, 0);
+    chmod("/dev/sem/q20frame_rdy", 0666);  /* same for the named semaphore */
+    if (shm == MAP_FAILED || rdy == SEM_FAILED) {
+      P("shm mmap/sem failed errno=%d (%s)\n", errno, strerror(errno));
+      return 68;
+    }
+    P("shm watch %s (semaphore), slay to stop\n", shmname);
+    screen_event_t ev = 0;
+    screen_create_event(&ev);
+    for (;;) {
+      if (ev != 0) pump_input(ctx, ev, path);
+      /* sem_timedwait, not sem_wait: the input pump must keep running while
+       * the app is idle (no frames -> no sem posts -> the wait would starve
+       * the touch publish forever). */
+      struct timespec ts;
+      clock_gettime(CLOCK_REALTIME, &ts);
+      ts.tv_nsec += 10000000;
+      if (ts.tv_nsec >= 1000000000) { ts.tv_nsec -= 1000000000; ts.tv_sec++; }
+      if (sem_timedwait(rdy, &ts) != 0) continue;
+      const double t0 = now_ms();
+      for (int y = 0; y < size; y++)
+        memcpy((unsigned char*)ptr + (size_t)y * stride, shm + (size_t)y * shmsz / size, (size_t)size * 4);
+      int rect[4] = {0, 0, size, size};
+      int prc = screen_post_window(win, buf, 1, rect, 0);
+      screen_flush_context(ctx, 0);
+      P("shm redraw rc=%d post=%.1f in2post=%.0f ms\n", prc, now_ms() - t0,
+        last_in_ms < 0 ? -1 : now_ms() - last_in_ms);
+    }
+  }
 
   if (envInt("FACADE_WATCH", 0)) {
     /* A8 resident mode: poll <path>.seq (content, not mtime) and re-post on
