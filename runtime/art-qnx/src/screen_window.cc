@@ -99,7 +99,11 @@ bool create() {
   int pos[2] = {0, 0};
   screen_set_window_property_iv(gWin, SCREEN_PROPERTY_POSITION, pos);
   attachDisplay(gWin, gCtx);
-  int visible = 1;
+  // The producer's window only exists so lockCanvas has a real Screen buffer;
+  // the compositor's window is the one true panel (two visible windows in the
+  // same group alternate per post and the panel blinks - the editor's cursor
+  // redraws exposed it).
+  int visible = 0;
   screen_set_window_property_iv(gWin, SCREEN_PROPERTY_VISIBLE, &visible);
 
   // The buffer size a window inherits from its display is what gets allocated;

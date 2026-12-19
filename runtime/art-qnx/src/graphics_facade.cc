@@ -651,6 +651,7 @@ JNINativeMethod gStaticLayoutMethods[] = {
 struct FPath {
   std::vector<char> verbs;   // 'M' 'L' 'Q' 'C' 'Z'
   std::vector<float> points; // x, y pairs: M and L one, Q two, C three
+  int fillType = 0;          // Path.FillType.WINDING, as a fresh SkPath
 };
 
 FPath* pathAt(jlong h) { return reinterpret_cast<FPath*>(h); }
@@ -677,6 +678,10 @@ void Path_cubicTo(JNIEnv*, jclass, jlong h, jfloat x1, jfloat y1, jfloat x2, jfl
   add(h, 'C', {x1, y1, x2, y2, x3, y3});
 }
 void Path_close(JNIEnv*, jclass, jlong h) { add(h, 'Z', {}); }
+// TextView.getUpdatedHighlightPath resets the Path and re-applies the fill
+// type (Path.reset(): getFillType -> native_reset -> setFillType).
+jint Path_getFillType(JNIEnv*, jclass, jlong h) { return pathAt(h)->fillType; }
+void Path_setFillType(JNIEnv*, jclass, jlong h, jint ft) { pathAt(h)->fillType = ft; }
 
 // Float triplets (length fraction, x, y), as stock Path.cpp. PathInterpolator
 // relies on exact endpoints and x never decreasing along a monotonic curve.
@@ -755,6 +760,8 @@ JNINativeMethod gPathMethods[] = {
   { "native_quadTo", "(JFFFF)V", reinterpret_cast<void*>(Path_quadTo) },
   { "native_cubicTo", "(JFFFFFF)V", reinterpret_cast<void*>(Path_cubicTo) },
   { "native_close", "(J)V", reinterpret_cast<void*>(Path_close) },
+  { "native_getFillType", "(J)I", reinterpret_cast<void*>(Path_getFillType) },
+  { "native_setFillType", "(JI)V", reinterpret_cast<void*>(Path_setFillType) },
   { "native_approximate", "(JF)[F", reinterpret_cast<void*>(Path_approximate) },
 };
 
@@ -1302,6 +1309,10 @@ void Canvas_drawCircle(JNIEnv*, jclass, jlong h, jfloat cx, jfloat cy, jfloat ra
   SkCanvas* c = skOf(h);
   if (c) c->drawCircle(cx, cy, radius, skPaintOf(paintAt(paint)));
 }
+void Canvas_drawLine(JNIEnv*, jclass, jlong h, jfloat x0, jfloat y0, jfloat x1, jfloat y1, jlong paint) {
+  SkCanvas* c = skOf(h);
+  if (c) c->drawLine(x0, y0, x1, y1, skPaintOf(paintAt(paint)));
+}
 
 // A text run at a baseline origin, drawn straight from the UTF-16 units: Skia
 // shapes and advances through the same FreeType face the measure path uses, so
@@ -1470,6 +1481,7 @@ JNINativeMethod gCanvasMethods[] = {
   { "native_drawColor", "(JII)V", reinterpret_cast<void*>(Canvas_drawColor) },
   { "native_drawPaint", "(JJ)V", reinterpret_cast<void*>(Canvas_drawPaint) },
   { "native_drawRect", "(JFFFFJ)V", reinterpret_cast<void*>(Canvas_drawRect) },
+  { "native_drawLine", "(JFFFFJ)V", reinterpret_cast<void*>(Canvas_drawLine) },
   { "native_drawRoundRect", "(JFFFFFFJ)V", reinterpret_cast<void*>(Canvas_drawRoundRect) },
   { "native_drawCircle", "(JFFFJ)V", reinterpret_cast<void*>(Canvas_drawCircle) },
   { "native_drawText", "(J[CIIFFIJJ)V", reinterpret_cast<void*>(Canvas_drawText_C) },

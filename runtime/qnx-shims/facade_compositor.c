@@ -159,7 +159,21 @@ static void pump_input(screen_context_t ctx, screen_event_t ev, const char* fram
       enqueue('K', sym, flags);
       publish_input(framepath);
     } else {
-      P("input other type=%d\n", type);
+      /* NOD-33 debug: what the Q20 really sends. Dump the touch/keyboard
+       * properties so the real event codes can be read off this device.
+       * Type 15 = the optical trackpad (buttons=1 on click); its movement
+       * delta may be SOURCE_POSITION or JOG_COUNT, not POSITION. */
+      int b = 0, pos[2] = {0, 0}, src[2] = {0, 0}, jog = 0, iv = 0, wheel = 0, sym = 0, flags = 0;
+      screen_get_event_property_iv(ev, SCREEN_PROPERTY_BUTTONS, &b);
+      screen_get_event_property_iv(ev, SCREEN_PROPERTY_POSITION, pos);
+      screen_get_event_property_iv(ev, SCREEN_PROPERTY_SOURCE_POSITION, src);
+      screen_get_event_property_iv(ev, SCREEN_PROPERTY_JOG_COUNT, &jog);
+      screen_get_event_property_iv(ev, SCREEN_PROPERTY_INPUT_VALUE, &iv);
+      screen_get_event_property_iv(ev, SCREEN_PROPERTY_MOUSE_WHEEL, &wheel);
+      screen_get_event_property_iv(ev, SCREEN_PROPERTY_KEY_SYM, &sym);
+      screen_get_event_property_iv(ev, SCREEN_PROPERTY_KEY_FLAGS, &flags);
+      P("input other type=%d buttons=%d pos=%d,%d src=%d,%d jog=%d iv=%d wheel=%d sym=0x%x flags=0x%x\n",
+        type, b, pos[0], pos[1], src[0], src[1], jog, iv, wheel, sym, flags);
     }
   }
 }

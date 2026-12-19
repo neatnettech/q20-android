@@ -535,6 +535,7 @@ public final class Launcher {
         // android-23.jar; reflect. Skips the InputChannel so setView needs no
         // input natives until real touch is wired.
         set(p, "inputFeatures", ((Integer) get(p, "inputFeatures")) | 0x2);
+        set(act, "mDecor", decor);   // handleResumeActivity sets it in stock; makeVisible reads it
         call(act, "makeVisible");        // adds the decor; ViewRootImpl schedules the first traversal
         pumpLooper(500);                 // run it: measure, layout, draw
     }
@@ -572,7 +573,11 @@ public final class Launcher {
                             rectSet(a[5], 0, 0, 0, 0);   // outContentInsets
                             rectSet(a[6], 0, 0, 0, 0);   // outStableInsets
                             rectSet(a[7], 0, 0, 0, 0);   // outOutsets
-                            return 0;                    // ADD_OKAY
+                            // ADD_OKAY | ADD_FLAG_APP_VISIBLE | ADD_FLAG_IN_TOUCH_MODE:
+                            // setView reads the APP_VISIBLE bit into mAppVisible, and
+                            // getHostVisibility() reports GONE without it - the traversal
+                            // then lays out but never draws and never reschedules.
+                            return 3;
                         }
                         if (n.equals("relayout")) {
                             rectSet(a[7], 0, 0, SCREEN_PX, SCREEN_PX);  // outFrame
@@ -1063,6 +1068,7 @@ public final class Launcher {
             case 0xf054: return KeyEvent.KEYCODE_DPAD_DOWN;
             case 0xf067: return KeyEvent.KEYCODE_MENU;
             case 0x1b: case 0xf01b: return -1;  // Escape -> Back
+            case 0xf232: return -1;             // the Q20's own Back key (measured 2026-12-19) -> pop the stack
             default: return 0;
         }
     }
@@ -1180,21 +1186,27 @@ public final class Launcher {
         }
         Surface s = sSurface;
         Canvas c = s.lockCanvas(null);
-        boolean first = sFrames++ == 0;
-        if (first) {
-            check("canvas " + c.getWidth() + "x" + c.getHeight(), c.getWidth() > 0 && c.getHeight() > 0);
-            themeColor("colorButtonNormal", android.R.attr.colorButtonNormal);
-            themeColor("colorControlHighlight", android.R.attr.colorControlHighlight);
-            themeColor("textColorPrimary", android.R.attr.textColorPrimary);
-        }
-        long t1 = SystemClock.uptimeMillis();
-        sDecor.draw(c);
         long t2 = SystemClock.uptimeMillis();
-        s.unlockCanvasAndPost(c);
-        sMs[1] = (int) (t1 - t0);
-        sMs[2] = (int) (t2 - t1);
+        try {
+            boolean first = sFrames++ == 0;
+            if (first) {
+                check("canvas " + c.getWidth() + "x" + c.getHeight(), c.getWidth() > 0 && c.getHeight() > 0);
+                themeColor("colorButtonNormal", android.R.attr.colorButtonNormal);
+                themeColor("colorControlHighlight", android.R.attr.colorControlHighlight);
+                themeColor("textColorPrimary", android.R.attr.textColorPrimary);
+            }
+            long t1 = SystemClock.uptimeMillis();
+            sDecor.draw(c);
+            t2 = SystemClock.uptimeMillis();
+            sMs[1] = (int) (t1 - t0);
+            sMs[2] = (int) (t2 - t1);
+            if (first) check("draw pass completed", true);
+        } finally {
+            // A missing native (or any draw throw) must not wedge the Surface
+            // locked for every later frame.
+            s.unlockCanvasAndPost(c);
+        }
         sMs[3] = (int) (SystemClock.uptimeMillis() - t2);
-        if (first) check("draw pass completed", true);
     }
 
     // Which theme attribute the button background resolves through: the draw
