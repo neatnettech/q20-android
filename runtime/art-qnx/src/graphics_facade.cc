@@ -1752,6 +1752,34 @@ JNINativeMethod gRegionMethods[] = {
   { "translate", "(IILandroid/graphics/Region;)V", reinterpret_cast<void*>(Region_translate) },
 };
 
+// ---- NOD-31 phase 2: InputChannel/InputEventReceiver no-ops ----
+// The real setView path creates an InputChannel + WindowInputEventReceiver
+// unless INPUT_FEATURE_NO_INPUT_CHANNEL is set. In-process there is no binder
+// to marshal a channel fd through, so the natives are no-ops: nativeInit
+// returns a fake pointer so the Java receiver believes it is live. Events
+// arrive through the compositor file and the Launcher's input router instead
+// of the channel, so finishInputEvent is never reached either.
+static jlong InputEventReceiver_nativeInit(JNIEnv*, jclass, jobject, jobject, jobject) { return 1; }
+static void InputEventReceiver_nativeDispose(JNIEnv*, jclass, jlong) {}
+static void InputEventReceiver_nativeFinishInputEvent(JNIEnv*, jclass, jlong, jint, jboolean) {}
+static jboolean InputEventReceiver_nativeConsumeBatchedInputEvents(JNIEnv*, jclass, jlong, jlong) {
+  return JNI_FALSE;  // no channel events ever arrive; nothing to consume
+}
+static void InputChannel_nativeDispose(JNIEnv*, jclass, jboolean) {}
+
+JNINativeMethod gInputEventReceiverMethods[] = {
+  { "nativeInit",
+    "(Ljava/lang/ref/WeakReference;Landroid/view/InputChannel;Landroid/os/MessageQueue;)J",
+    reinterpret_cast<void*>(InputEventReceiver_nativeInit) },
+  { "nativeDispose", "(J)V", reinterpret_cast<void*>(InputEventReceiver_nativeDispose) },
+  { "nativeFinishInputEvent", "(JIZ)V", reinterpret_cast<void*>(InputEventReceiver_nativeFinishInputEvent) },
+  { "nativeConsumeBatchedInputEvents", "(JJ)Z",
+    reinterpret_cast<void*>(InputEventReceiver_nativeConsumeBatchedInputEvents) },
+};
+JNINativeMethod gInputChannelMethods[] = {
+  { "nativeDispose", "(Z)V", reinterpret_cast<void*>(InputChannel_nativeDispose) },
+};
+
 }  // namespace
 
 void register_qnx_graphics(JNIEnv* env) {
@@ -1813,4 +1841,8 @@ void register_qnx_graphics(JNIEnv* env) {
   jniRegisterNativeMethods(env, "com/android/internal/view/animation/NativeInterpolatorFactoryHelper",
                            gInterpolatorFactoryMethods, NELEM(gInterpolatorFactoryMethods));
   jniRegisterNativeMethods(env, "android/emoji/EmojiFactory", gEmojiFactoryMethods, NELEM(gEmojiFactoryMethods));
+  jniRegisterNativeMethods(env, "android/view/InputEventReceiver", gInputEventReceiverMethods,
+                           NELEM(gInputEventReceiverMethods));
+  jniRegisterNativeMethods(env, "android/view/InputChannel", gInputChannelMethods,
+                           NELEM(gInputChannelMethods));
 }

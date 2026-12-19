@@ -131,6 +131,7 @@ public final class Launcher {
             } else if (mode.equals("window")) {
                 sRealWindows = true;
                 activity(apk, activityClass);
+                if (args.length > 3) taps(java.util.Arrays.copyOfRange(args, 3, args.length));
             } else {
                 System.out.println("facade: unknown mode " + mode);
                 System.exit(2);
@@ -434,7 +435,22 @@ public final class Launcher {
         }
         dump(decor, "", 0, 0);
         sStack.push(act);
+        focusTop();
         return act;
+    }
+
+    // NOD-31 phase 2: WMS grants window focus when the top window changes
+    // (windowFocusChanged); without it every requestFocus is a silent no-op
+    // and key events find no focus target. The covered windows lose focus.
+    static void focusTop() throws Exception {
+        if (!sRealWindows) return;
+        for (Activity a : sStack) {
+            Object root = rootFor(a.getWindow().getDecorView());
+            if (root != null) {
+                call(root, "windowFocusChanged", a == sStack.peek(), true);
+                pumpLooper(200);  // the focus change is a posted message; let it land
+            }
+        }
     }
 
     static ActivityInfo findActivityInfo(String cls) throws Exception {
@@ -474,6 +490,7 @@ public final class Launcher {
         call(parent, "performRestart");  // requeries managed cursors (the new note)
         call(parent, "performResume");
         layoutPass();
+        focusTop();
         System.out.println("facade: back to " + parent.getClass().getSimpleName());
     }
 
@@ -530,11 +547,6 @@ public final class Launcher {
     static void attachReal(Activity act, View decor) throws Exception {
         if (sHandler == null) sHandler = new Handler(Looper.getMainLooper());
         setStatic(Class.forName("android.view.WindowManagerGlobal"), "sWindowSession", windowSession());
-        WindowManager.LayoutParams p = act.getWindow().getAttributes();
-        // inputFeatures + INPUT_FEATURE_NO_INPUT_CHANNEL (0x2) are hidden from
-        // android-23.jar; reflect. Skips the InputChannel so setView needs no
-        // input natives until real touch is wired.
-        set(p, "inputFeatures", ((Integer) get(p, "inputFeatures")) | 0x2);
         set(act, "mDecor", decor);   // handleResumeActivity sets it in stock; makeVisible reads it
         call(act, "makeVisible");        // adds the decor; ViewRootImpl schedules the first traversal
         pumpLooper(500);                 // run it: measure, layout, draw
@@ -911,11 +923,53 @@ public final class Launcher {
         java.util.Arrays.fill(sMax, 0);
     }
 
+    // ---- NOD-31 phase 2: the input router ----
+    // WMS semantics: touch goes to the topmost window containing the point,
+    // keys to the topmost focusable (the stack top - covered activities are
+    // stopped). In window mode events dispatch through the window's real
+    // ViewRootImpl (the IWindow.dispatchInputEvent entry); the hand-built
+    // path keeps the direct decor dispatch.
+    static View topWindowAt(float x, float y) {
+        java.util.Iterator<Activity> it = sStack.descendingIterator();
+        while (it.hasNext()) {
+            View d = it.next().getWindow().getDecorView();
+            if (x >= 0 && y >= 0 && x < d.getWidth() && y < d.getHeight()) return d;
+        }
+        return sDecor;
+    }
+
+    static Object rootFor(View decor) throws Exception {
+        Object g = Class.forName("android.view.WindowManagerGlobal").getMethod("getInstance").invoke(null);
+        List<?> views = (List<?>) get(g, "mViews");
+        List<?> roots = (List<?>) get(g, "mRoots");
+        for (int i = 0; i < views.size(); i++) if (views.get(i) == decor) return roots.get(i);
+        return null;
+    }
+
     static void touch(long downTime, long eventTime, int action, float x, float y) {
         MotionEvent me = MotionEvent.obtain(downTime, eventTime, action, x, y, 0);
         me.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        if (sRealWindows) {
+            try {
+                Object root = rootFor(topWindowAt(x, y));
+                if (root != null) { call(root, "dispatchInputEvent", me); return; }  // root owns it; no recycle
+            } catch (Exception e) {
+                throw new RuntimeException("touch route", e);
+            }
+        }
         sDecor.dispatchTouchEvent(me);
         me.recycle();
+    }
+
+    static boolean routeKey(KeyEvent ke) {
+        if (!sRealWindows) return sDecor.dispatchKeyEvent(ke);
+        try {
+            Object root = rootFor(sStack.peek().getWindow().getDecorView());
+            if (root != null) { call(root, "dispatchInputEvent", ke); return true; }
+        } catch (Exception e) {
+            throw new RuntimeException("key route", e);
+        }
+        return sDecor.dispatchKeyEvent(ke);
     }
 
     // A9 headless touch check: run the arguments in order on the main looper.
@@ -1049,8 +1103,8 @@ public final class Launcher {
                 if (et != null) et.requestFocus();
             }
             long t = SystemClock.uptimeMillis();
-            sDecor.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0));
-            sDecor.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_UP, code, 0));
+            routeKey(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0));
+            routeKey(new KeyEvent(t, t, KeyEvent.ACTION_UP, code, 0));
         }
         System.out.println("facade: live key sym=0x" + Integer.toHexString(sym) + " code=" + code);
     }
@@ -1081,7 +1135,7 @@ public final class Launcher {
         EditText et = firstEditText(sDecor);
         if (et != null) et.requestFocus();
         long t = SystemClock.uptimeMillis();
-        boolean ok = sDecor.dispatchKeyEvent(new KeyEvent(t, str, KeyCharacterMap.VIRTUAL_KEYBOARD, 0));
+        boolean ok = routeKey(new KeyEvent(t, str, KeyCharacterMap.VIRTUAL_KEYBOARD, 0));
         System.out.println("facade: keys \"" + str + "\" handled=" + ok);
     }
 
@@ -1139,8 +1193,8 @@ public final class Launcher {
         if (code == 0) throw new IllegalArgumentException("unhandled key " + name);
         if ("ENTER DEL".indexOf(name) >= 0) { EditText et = firstEditText(sDecor); if (et != null) et.requestFocus(); }
         long t = SystemClock.uptimeMillis();
-        sDecor.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0));
-        sDecor.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_UP, code, 0));
+        routeKey(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0));
+        routeKey(new KeyEvent(t, t, KeyEvent.ACTION_UP, code, 0));
         System.out.println("facade: key " + name);
     }
 
