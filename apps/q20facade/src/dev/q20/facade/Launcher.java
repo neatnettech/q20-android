@@ -18,14 +18,18 @@ import android.content.pm.ResolveInfo;
 import android.database.Cursor;
 import android.net.Uri;
 import android.content.res.AssetManager;
+import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.content.res.XmlResourceParser;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffColorFilter;
 import android.graphics.Rect;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
@@ -990,6 +994,33 @@ public final class Launcher {
         System.out.println("facade: tap at " + (int) x + "," + (int) y);
     }
 
+    // press:<id>: a down, a held pause so the pressed state (and the
+    // RippleDrawable) draws, then the up. The NOD-27 probe.
+    static void pressHold(String name) throws Exception {
+        View v = viewById(name);
+        int[] loc = new int[2];
+        v.getLocationInWindow(loc);
+        float x = loc[0] + v.getWidth() / 2f, y = loc[1] + v.getHeight() / 2f;
+        long t = SystemClock.uptimeMillis();
+        touch(t, t, MotionEvent.ACTION_DOWN, x, y);
+        pumpLooper(400);  // the hold: the ripple draws (and missing natives throw)
+        touch(t, t + 400, MotionEvent.ACTION_UP, x, y);
+        System.out.println("facade: press " + name + " at " + (int) x + "," + (int) y);
+    }
+
+    // The NOD-27 probe: a masked RippleDrawable drawn software (the mask
+    // path is where the Bitmap natives would be missing).
+    static void rippleMask() throws Exception {
+        RippleDrawable r = new RippleDrawable(ColorStateList.valueOf(0xffff0000),
+                new android.graphics.drawable.ColorDrawable(0xff00ff00),
+                new android.graphics.drawable.ColorDrawable(0xffffffff));
+        r.setBounds(0, 0, 200, 200);
+        Bitmap b = Bitmap.createBitmap(200, 200, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(b);
+        r.draw(c);
+        check("ripple mask drew", true);
+    }
+
     // ---- NOD-31 phase 2: the input router ----
     // WMS semantics: touch goes to the topmost window containing the point,
     // keys to the topmost focusable (the stack top - covered activities are
@@ -1112,6 +1143,8 @@ public final class Launcher {
                     else if (a.startsWith("long:")) { contextMenu(a.substring(5)); }
                     else if (a.startsWith("dialog:")) { dialog(); }
                     else if (a.startsWith("at:")) { tapAt(a); }
+                    else if (a.startsWith("press:")) { pressHold(a.substring(6)); }
+                    else if (a.equals("ripplemask")) { rippleMask(); }
                     else if (a.equals("dialoggone")) {
                         check("dialog dismissed on outside tap", sDialog == null || !sDialog.isShowing());
                     } else if (eq >= 0) {
