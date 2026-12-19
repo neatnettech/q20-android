@@ -1,6 +1,7 @@
 package dev.q20.facade;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.Application;
 import android.app.Instrumentation;
 import android.content.ContentValues;
@@ -24,6 +25,7 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffColorFilter;
+import android.graphics.Rect;
 import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
@@ -444,13 +446,12 @@ public final class Launcher {
     // and key events find no focus target. The covered windows lose focus.
     static void focusTop() throws Exception {
         if (!sRealWindows) return;
+        pumpLooper(200);  // let any pending first traversal settle (its mFirst block wipes mHasWindowFocus)
         for (Activity a : sStack) {
             Object root = rootFor(a.getWindow().getDecorView());
-            if (root != null) {
-                call(root, "windowFocusChanged", a == sStack.peek(), true);
-                pumpLooper(200);  // the focus change is a posted message; let it land
-            }
+            if (root != null) call(root, "windowFocusChanged", a == sStack.peek(), true);
         }
+        pumpLooper(200);  // the focus change is a posted message; let it land
     }
 
     static ActivityInfo findActivityInfo(String cls) throws Exception {
@@ -592,9 +593,25 @@ public final class Launcher {
                             return 3;
                         }
                         if (n.equals("relayout")) {
-                            rectSet(a[7], 0, 0, SCREEN_PX, SCREEN_PX);  // outFrame
+                            // Frame from the LayoutParams: MATCH_PARENT (-1) fills the
+                            // panel; an explicit size (dialogs) centers on it.
+                            // shortcut: WRAP_CONTENT windows get the full panel too;
+                            // proper wrap-content sizing needs WMS-style measuring.
+                            WindowManager.LayoutParams lp = (WindowManager.LayoutParams) a[2];
+                            int w = lp.width > 0 ? lp.width : SCREEN_PX;
+                            int h = lp.height > 0 ? lp.height : SCREEN_PX;
+                            int x = (SCREEN_PX - w) / 2, y = (SCREEN_PX - h) / 2;
+                            rectSet(a[7], x, y, x + w, y + h);  // outFrame
                             for (int i = 8; i <= 12; i++) rectSet(a[i], 0, 0, 0, 0);
                             if (a[14] != null) set(a[14], "mNativeObject", 1L);  // outSurface valid
+                            // The window frame (not the 0,0-based decor bounds) is what
+                            // the router hit-tests; record it per decor via W.mViewAncestor.
+                            try {
+                                Object anc = get(a[0], "mViewAncestor");
+                                Object root = anc == null ? null : get(anc, "referent");
+                                Object decor = root == null ? null : get(root, "mView");
+                                if (decor != null) sWindowFrames.put((View) decor, new Rect(x, y, x + w, y + h));
+                            } catch (Exception ignored) { }
                             return 0;
                         }
                         if (n.equals("getDisplayFrame")) { rectSet(a[1], 0, 0, SCREEN_PX, SCREEN_PX); return null; }
@@ -923,23 +940,68 @@ public final class Launcher {
         java.util.Arrays.fill(sMax, 0);
     }
 
+    // ---- NOD-31 phase 3: a real dialog window ----
+
+    static AlertDialog sDialog;
+
+    // The exit test vehicle: a real AlertDialog (own window, own ViewRootImpl
+    // in window mode), explicitly sized so the fake relayout gives it a real
+    // frame the router can hit-test. An outside tap must dismiss it.
+    static void dialog() throws Exception {
+        Activity top = sStack.peek();
+        sDialog = new AlertDialog.Builder(top)
+                .setTitle("Q20 dialog").setMessage("tap outside to dismiss")
+                .setPositiveButton("OK", null).show();
+        sDialog.getWindow().setLayout(400, 400);
+        check("dialog showing", sDialog.isShowing());
+    }
+
+    static void tapAt(String spec) {
+        int c = spec.indexOf(',');
+        float x = Float.parseFloat(spec.substring(3, c)), y = Float.parseFloat(spec.substring(c + 1));
+        long t = SystemClock.uptimeMillis();
+        touch(t, t, MotionEvent.ACTION_DOWN, x, y);
+        touch(t, t + 60, MotionEvent.ACTION_UP, x, y);
+        System.out.println("facade: tap at " + (int) x + "," + (int) y);
+    }
+
     // ---- NOD-31 phase 2: the input router ----
     // WMS semantics: touch goes to the topmost window containing the point,
     // keys to the topmost focusable (the stack top - covered activities are
     // stopped). In window mode events dispatch through the window's real
     // ViewRootImpl (the IWindow.dispatchInputEvent entry); the hand-built
     // path keeps the direct decor dispatch.
-    static View topWindowAt(float x, float y) {
-        java.util.Iterator<Activity> it = sStack.descendingIterator();
-        while (it.hasNext()) {
-            View d = it.next().getWindow().getDecorView();
-            if (x >= 0 && y >= 0 && x < d.getWidth() && y < d.getHeight()) return d;
+    // sWindowFrames: each window's frame as the fake relayout reported it
+    // (decor bounds stay 0,0-based; the frame is the hit-test shape).
+    static final Map<View, Rect> sWindowFrames = new HashMap<View, Rect>();
+
+    static Object windowGlobal() throws Exception {
+        return Class.forName("android.view.WindowManagerGlobal").getMethod("getInstance").invoke(null);
+    }
+
+    // All real windows, topmost last (WindowManagerGlobal.addView appends).
+    static List<?> allWindows() throws Exception {
+        return (List<?>) get(windowGlobal(), "mViews");
+    }
+
+    static View topWindow() throws Exception {
+        List<?> views = allWindows();
+        return views.isEmpty() ? sDecor : (View) views.get(views.size() - 1);
+    }
+
+    static View topWindowAt(float x, float y) throws Exception {
+        List<?> views = allWindows();
+        for (int i = views.size() - 1; i >= 0; i--) {
+            View d = (View) views.get(i);
+            Rect f = sWindowFrames.get(d);
+            if (f != null ? f.contains((int) x, (int) y)
+                    : x >= 0 && y >= 0 && x < d.getWidth() && y < d.getHeight()) return d;
         }
         return sDecor;
     }
 
     static Object rootFor(View decor) throws Exception {
-        Object g = Class.forName("android.view.WindowManagerGlobal").getMethod("getInstance").invoke(null);
+        Object g = windowGlobal();
         List<?> views = (List<?>) get(g, "mViews");
         List<?> roots = (List<?>) get(g, "mRoots");
         for (int i = 0; i < views.size(); i++) if (views.get(i) == decor) return roots.get(i);
@@ -947,16 +1009,38 @@ public final class Launcher {
     }
 
     static void touch(long downTime, long eventTime, int action, float x, float y) {
-        MotionEvent me = MotionEvent.obtain(downTime, eventTime, action, x, y, 0);
-        me.setSource(InputDevice.SOURCE_TOUCHSCREEN);
         if (sRealWindows) {
             try {
-                Object root = rootFor(topWindowAt(x, y));
+                View top = topWindow();
+                View target = topWindowAt(x, y);
+                if (target != top) {
+                    // Outside the top window: stock WMS delivers the same tap in
+                    // the window's own coordinates; the negative position makes a
+                    // cancelable dialog's shouldCloseOnTouch dismiss it, and the
+                    // event still goes to the window below.
+                    Object topRoot = rootFor(top);
+                    if (topRoot != null) {
+                        Rect tf = sWindowFrames.get(top);
+                        MotionEvent outside = MotionEvent.obtain(downTime, eventTime, action,
+                                x - (tf != null ? tf.left : 0), y - (tf != null ? tf.top : 0), 0);
+                        outside.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                        call(topRoot, "dispatchInputEvent", outside);
+                    }
+                }
+                Rect f = sWindowFrames.get(target);
+                MotionEvent me = MotionEvent.obtain(downTime, eventTime, action,
+                        x - (f != null ? f.left : 0), y - (f != null ? f.top : 0), 0);
+                me.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                Object root = rootFor(target);
                 if (root != null) { call(root, "dispatchInputEvent", me); return; }  // root owns it; no recycle
+                me.recycle();
+                return;
             } catch (Exception e) {
                 throw new RuntimeException("touch route", e);
             }
         }
+        MotionEvent me = MotionEvent.obtain(downTime, eventTime, action, x, y, 0);
+        me.setSource(InputDevice.SOURCE_TOUCHSCREEN);
         sDecor.dispatchTouchEvent(me);
         me.recycle();
     }
@@ -978,43 +1062,50 @@ public final class Launcher {
     // TextView at that point. Taps are 800 ms apart, past
     // config_longAnimTime, so result animations settle in between.
     static void taps(String[] args) throws Exception {
-        long at = 300;
-        for (final String a : args) {
-            final int eq = a.indexOf('=');
-            sHandler.postDelayed(new Runnable() {
-                public void run() {
-                    if (sDecor.isLayoutRequested()) layoutPass();  // what the live tick does
-                    try {
-                        if (a.startsWith("@")) { menuItem(a.substring(1)); return; }
-                        if (a.startsWith("type:")) { type(a.substring(5)); return; }
-                        if (a.startsWith("keys:")) { keys(a.substring(5)); return; }
-                        if (a.startsWith("key:")) { keyEvent(a.substring(4)); return; }
-                        if (a.startsWith("long:")) { contextMenu(a.substring(5)); return; }
-                    } catch (Exception e) { throw new RuntimeException(a, e); }
-                    if (eq >= 0) {
+        // Serial, not time-spaced: each step posts the next only when it is
+        // done. Fixed delays fire inside earlier steps' nested pumps (the
+        // launch chain pumps the looper itself), so a keys: step could run
+        // before the menu step's activity has launched and gained focus.
+        final int[] i = { 0 };
+        final RuntimeException done = new RuntimeException("taps done");
+        final Runnable[] step = new Runnable[1];
+        step[0] = new Runnable() {
+            public void run() {
+                if (i[0] >= args.length) throw done;
+                final String a = args[i[0]++];
+                final int eq = a.indexOf('=');
+                if (sDecor.isLayoutRequested()) layoutPass();  // what the live tick does
+                try {
+                    if (a.startsWith("@")) { menuItem(a.substring(1)); }
+                    else if (a.startsWith("type:")) { type(a.substring(5)); }
+                    else if (a.startsWith("keys:")) { keys(a.substring(5)); }
+                    else if (a.startsWith("key:")) { keyEvent(a.substring(4)); }
+                    else if (a.startsWith("long:")) { contextMenu(a.substring(5)); }
+                    else if (a.startsWith("dialog:")) { dialog(); }
+                    else if (a.startsWith("at:")) { tapAt(a); }
+                    else if (a.equals("dialoggone")) {
+                        check("dialog dismissed on outside tap", sDialog == null || !sDialog.isShowing());
+                    } else if (eq >= 0) {
                         View v = viewById(a.substring(0, eq));
                         CharSequence text = v instanceof TextView ? ((TextView) v).getText() : null;
                         check(a + " (got \"" + text + "\")", text != null && a.substring(eq + 1).contentEquals(text));
-                        return;
+                    } else {
+                        View v = viewById(a);
+                        int[] loc = new int[2];
+                        v.getLocationInWindow(loc);
+                        float x = loc[0] + v.getWidth() / 2f, y = loc[1] + v.getHeight() / 2f;
+                        long t = SystemClock.uptimeMillis();
+                        touch(t, t, MotionEvent.ACTION_DOWN, x, y);
+                        touch(t, t + 60, MotionEvent.ACTION_UP, x, y);
+                        System.out.println("facade: tapped " + a + " at " + (int) x + "," + (int) y);
                     }
-                    View v = viewById(a);
-                    int[] loc = new int[2];
-                    v.getLocationInWindow(loc);
-                    float x = loc[0] + v.getWidth() / 2f, y = loc[1] + v.getHeight() / 2f;
-                    long t = SystemClock.uptimeMillis();
-                    touch(t, t, MotionEvent.ACTION_DOWN, x, y);
-                    touch(t, t + 60, MotionEvent.ACTION_UP, x, y);
-                    System.out.println("facade: tapped " + a + " at " + (int) x + "," + (int) y);
+                } catch (Exception e) {
+                    throw new RuntimeException(a, e);
                 }
-            }, at);
-            if (eq < 0) at += 800;
-        }
-        // ponytail: the main looper may not quit, so a sentinel thrown from
-        // a posted runnable ends this loop() after the last argument.
-        final RuntimeException done = new RuntimeException("taps done");
-        sHandler.postDelayed(new Runnable() {
-            public void run() { throw done; }
-        }, at + 300);
+                sHandler.postDelayed(step[0], 60);  // let this step's posted events process, then the next
+            }
+        };
+        sHandler.post(step[0]);
         try {
             Looper.loop();
         } catch (RuntimeException e) {
