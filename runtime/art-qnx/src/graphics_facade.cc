@@ -1565,17 +1565,21 @@ static void compositeInto(raster::Surface& out) {
 }
 
 void Surface_unlockCanvasAndPost(JNIEnv*, jclass, jlong, jobject) {
-  raster::Surface s;
-  const bool postable = q20screen::acquire(&s);
-  static std::vector<uint8_t> scratch;  // headless composite target
-  if (!postable) {
-    if (gPanel == 0) gPanel = 720;
-    if (scratch.empty()) scratch.resize((size_t)gPanel * gPanel * 4);
-    memset(scratch.data(), 0, scratch.size());
-    s = raster::Surface{scratch.data(), gPanel, gPanel, gPanel * 4};
-  }
+  // Composite into a PACKED buffer (stride = w*4) so the RAW/PNG write is a
+  // single fwrite: the row-by-row write of the strided screen buffer cost
+  // ~130ms per frame on QNX (NOD-29). The screen post gets a memcpy per row.
+  if (gPanel == 0) gPanel = 720;
+  static std::vector<uint8_t> packed;
+  if (packed.empty()) packed.resize((size_t)gPanel * gPanel * 4);
+  memset(packed.data(), 0, packed.size());
+  raster::Surface s{packed.data(), gPanel, gPanel, gPanel * 4};
   compositeInto(s);
-  if (postable) q20screen::post();
+  raster::Surface scr;
+  if (q20screen::acquire(&scr)) {
+    for (int y = 0; y < s.h; y++)
+      memcpy(scr.px + (size_t)y * scr.stride, s.px + (size_t)y * s.stride, (size_t)s.w * 4);
+    q20screen::post();
+  }
   const char* png = getenv("Q20_DRAW_PNG");
   if (png != nullptr && png[0] != '\0') {
     ALOGI("write_png %s ok=%d", png, raster::write_png(png, s));
@@ -1597,10 +1601,7 @@ void Surface_unlockCanvasAndPost(JNIEnv*, jclass, jlong, jobject) {
     if (f == nullptr) {
       ALOGE("Q20_DRAW_RAW fopen %s failed", raw);
     } else {
-      size_t rowBytes = (size_t)s.w * 4;
-      size_t wrote = 0;
-      for (int y = 0; y < s.h; y++)
-        wrote += fwrite(s.px + (size_t)y * s.stride, 1, rowBytes, f);
+      size_t wrote = fwrite(s.px, 1, (size_t)s.w * s.h * 4, f);  // one packed write
       fclose(f);
       static unsigned sSeq = 0;  // per-process; fine while each draw is a fresh launch
       char seqpath[512];
