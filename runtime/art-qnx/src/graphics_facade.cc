@@ -1609,6 +1609,9 @@ void Surface_unlockCanvasAndPost(JNIEnv*, jclass, jlong, jobject) {
     if (sShm != MAP_FAILED && sShmSem != SEM_FAILED) {
       memcpy(sShm, s.px, (size_t)gPanel * gPanel * 4);
       sem_post(sShmSem);
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      ALOGI("Q20_SHM post t=%lld", (long long)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000));
     }
   }
   // Q20_DRAW_RAW: the composite as tightly packed w*h*4 RGBA8888 (stride

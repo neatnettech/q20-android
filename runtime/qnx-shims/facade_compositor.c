@@ -360,21 +360,17 @@ int main(int argc, char** argv) {
     screen_create_event(&ev);
     for (;;) {
       if (ev != 0) pump_input(ctx, ev, path);
-      /* sem_timedwait, not sem_wait: the input pump must keep running while
-       * the app is idle (no frames -> no sem posts -> the wait would starve
-       * the touch publish forever). */
-      struct timespec ts;
-      clock_gettime(CLOCK_REALTIME, &ts);
-      ts.tv_nsec += 10000000;
-      if (ts.tv_nsec >= 1000000000) { ts.tv_nsec -= 1000000000; ts.tv_sec++; }
-      if (sem_timedwait(rdy, &ts) != 0) continue;
+      /* sem_trywait + sleep, not sem_timedwait: the QNX timedwait's clock
+       * base is ambiguous and the waits never woke (NOD-29). The trywait
+       * keeps the input pump running while the app is idle. */
+      if (sem_trywait(rdy) != 0) { usleep(10000); continue; }
       const double t0 = now_ms();
       for (int y = 0; y < size; y++)
         memcpy((unsigned char*)ptr + (size_t)y * stride, shm + (size_t)y * shmsz / size, (size_t)size * 4);
       int rect[4] = {0, 0, size, size};
       int prc = screen_post_window(win, buf, 1, rect, 0);
       screen_flush_context(ctx, 0);
-      P("shm redraw rc=%d post=%.1f in2post=%.0f ms\n", prc, now_ms() - t0,
+      P("shm redraw rc=%d t=%.0f post=%.1f in2post=%.0f ms\n", prc, now_ms(), now_ms() - t0,
         last_in_ms < 0 ? -1 : now_ms() - last_in_ms);
     }
   }
