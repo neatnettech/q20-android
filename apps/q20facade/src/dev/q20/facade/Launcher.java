@@ -1304,7 +1304,8 @@ public final class Launcher {
             routeKey(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0));
             routeKey(new KeyEvent(t, t, KeyEvent.ACTION_UP, code, 0));
         }
-        System.out.println("facade: live key sym=0x" + Integer.toHexString(sym) + " code=" + code);
+        System.out.println("facade: live key sym=0x" + Integer.toHexString(sym) + " code=" + code
+                + " t=" + SystemClock.uptimeMillis());
     }
 
     // QNX key syms (sys/keycodes.h: KEYCODE_PC_KEYS = 0xf000) to Android key
@@ -1393,7 +1394,7 @@ public final class Launcher {
         long t = SystemClock.uptimeMillis();
         routeKey(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0));
         routeKey(new KeyEvent(t, t, KeyEvent.ACTION_UP, code, 0));
-        System.out.println("facade: key " + name);
+        System.out.println("facade: key " + name + " t=" + SystemClock.uptimeMillis());
     }
 
     // The Q20 keys the ports use. Printable characters come through keys:/the
