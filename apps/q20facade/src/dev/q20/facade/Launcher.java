@@ -690,10 +690,30 @@ public final class Launcher {
     // the compositor publishes ASCII only ("D|M|U x y" lines, seq bumped after
     // the file close), and bytes need no charset decoder per 30 ms poll. A
     // Reader works since A9 (real NativeConverter); this predates it.
-    static long sInSeq = -1;  // highest absolute event index consumed
+    static long sInSeq = -1;  // highest absolute event index consumed; -1 = not primed yet
     static int[] q20PollInput() {
         String raw = System.getenv("Q20_DRAW_RAW");
-        return raw == null ? new int[0] : q20PollInput(raw);
+        return raw == null ? new int[0] : pollLive(raw);
+    }
+
+    // NOD-37: a launch's first poll only adopts the compositor's running total.
+    // Its ring still holds up to 32 events from before this launch; replayed,
+    // they were phantom taps and keys (a stale Back once exited the app).
+    static int[] pollLive(String raw) {
+        if (sInSeq < 0) { sInSeq = readSeq(raw); return new int[0]; }
+        return q20PollInput(raw);
+    }
+
+    // The compositor's running event total, 0 before its first publish.
+    static long readSeq(String raw) {
+        long seq = 0;
+        try (java.io.FileInputStream s = new java.io.FileInputStream(raw + ".input.seq")) {
+            int b;
+            while ((b = s.read()) >= 0 && b >= '0' && b <= '9') seq = seq * 10 + (b - '0');
+        } catch (java.io.IOException e) {
+            return 0;
+        }
+        return seq;
     }
 
     // Read the events the compositor published since our cursor. Each .input
@@ -701,14 +721,11 @@ public final class Launcher {
     // total; we emit only lines whose absolute index is past sInSeq, so no
     // event is replayed and (within the compositor's 32-event ring) none lost.
     static int[] q20PollInput(String raw) {
-        try {
-            java.io.FileInputStream s = new java.io.FileInputStream(raw + ".input.seq");
-            long seq = 0;
+        if (readSeq(raw) == sInSeq) return new int[0];  // != also catches compositor restarts
+        // try-with-resources: the manual close was skipped on any throw, which
+        // leaked the stream (the CloseGuard warnings, NOD-29).
+        try (java.io.FileInputStream f = new java.io.FileInputStream(raw + ".input")) {
             int b;
-            while ((b = s.read()) >= 0 && b >= '0' && b <= '9') seq = seq * 10 + (b - '0');
-            try { s.close(); } catch (Throwable ignored) { }
-            if (seq == sInSeq) return new int[0];  // != also catches compositor restarts
-            java.io.FileInputStream f = new java.io.FileInputStream(raw + ".input");
             int[] vals = new int[96];
             int n = 0;
             long maxIdx = sInSeq;
@@ -736,7 +753,6 @@ public final class Launcher {
                 vals[n++] = x;
                 vals[n++] = y;
             }
-            try { f.close(); } catch (Throwable ignored) { }
             sInSeq = maxIdx;  // the max we actually read, so a torn tail re-reads cleanly
             return java.util.Arrays.copyOf(vals, n);
         } catch (Throwable t) {
@@ -779,6 +795,13 @@ public final class Launcher {
         writeInput(base, 7, "7 K 104 1\n");
         int[] d = q20PollInput(base);
         check("input key line -> kind 3", d.length == 3 && d[0] == 3 && d[1] == 104 && d[2] == 1);
+        // A fresh launch skips the ring's history, then emits only what is new (NOD-37).
+        sInSeq = -1;
+        writeInput(base, 9, "8 D 1 2\n9 U 1 2\n");
+        int[] e0 = pollLive(base);
+        writeInput(base, 10, "8 D 1 2\n9 U 1 2\n10 D 5 6\n");
+        int[] e1 = pollLive(base);
+        check("input fresh launch skips history", e0.length == 0 && e1.length == 3 && e1[1] == 5);
         new java.io.File(base + ".input").delete();
         new java.io.File(base + ".input.seq").delete();
         sInSeq = -1;
