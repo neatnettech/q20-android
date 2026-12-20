@@ -54,14 +54,24 @@
 
 #define P(...) do { printf(__VA_ARGS__); fflush(stdout); } while (0)
 
-/* Perf: monotonic ms. last_in_ms is when the newest touch was dequeued, so
- * each redraw line can say how long after the input its frame was posted. */
+/* Perf: realtime ms, the app's Java uptimeMillis base (1.79e12), so these
+ * lines line up with the app's touch and Q20_SHM post lines. No input to post
+ * delta here: the compositor cannot tell which frame answers a touch (the old
+ * in2post was time since the last touch, so it climbed toward 1 s through
+ * every press animation). Pair a touch with the first app post whose rows
+ * change instead (NOD-29). */
 static double now_ms(void) {
   struct timespec ts;
-  clock_gettime(CLOCK_REALTIME, &ts);  // matches the app's Java uptimeMillis (1.79e12)
+  clock_gettime(CLOCK_REALTIME, &ts);
   return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
 }
-static double last_in_ms = -1;
+/* Screen event stamps are CLOCK_MONOTONIC ns (ages read a sane ~26 ms on
+ * 12-19); against now_ms the age printed the boot epoch instead. */
+static double mono_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
 static double read_ms, swz_ms, post_ms;
 
 static int envInt(const char* name, int fallback) {
@@ -147,11 +157,9 @@ static void pump_input(screen_context_t ctx, screen_event_t ev, const char* fram
       screen_get_event_property_iv(ev, SCREEN_PROPERTY_BUTTONS, &buttons);
       screen_get_event_property_iv(ev, SCREEN_PROPERTY_POSITION, pos);
       screen_get_event_property_llv(ev, SCREEN_PROPERTY_TIMESTAMP, &stamp);
-      last_in_ms = now_ms();
-      /* age: dequeue time minus the Screen event stamp, meaningful only if
-       * that stamp is CLOCK_MONOTONIC ns (unverified; a sane 0..40 says so) */
-      P("input touch type=%d buttons=%d pos=%d,%d age=%.1fms\n", type, buttons,
-        pos[0], pos[1], last_in_ms - stamp / 1e6);
+      /* age: dequeue minus the Screen event stamp, both monotonic */
+      P("input touch type=%d buttons=%d pos=%d,%d t=%.0f age=%.1fms\n", type, buttons,
+        pos[0], pos[1], now_ms(), mono_ms() - stamp / 1e6);
       enqueue((type == 100) ? 'D' : (type == 101) ? 'M' : 'U', pos[0], pos[1]);
       publish_input(framepath);
     } else if (type == SCREEN_EVENT_KEYBOARD) {
@@ -162,8 +170,7 @@ static void pump_input(screen_context_t ctx, screen_event_t ev, const char* fram
       int sym = 0, flags = 0;
       screen_get_event_property_iv(ev, SCREEN_PROPERTY_KEY_SYM, &sym);
       screen_get_event_property_iv(ev, SCREEN_PROPERTY_KEY_FLAGS, &flags);
-      last_in_ms = now_ms();
-      P("input key sym=0x%x flags=0x%x\n", sym, flags);
+      P("input key sym=0x%x flags=0x%x t=%.0f\n", sym, flags, now_ms());
       enqueue('K', sym, flags);
       publish_input(framepath);
     } else {
@@ -370,8 +377,7 @@ int main(int argc, char** argv) {
       int rect[4] = {0, 0, size, size};
       int prc = screen_post_window(win, buf, 1, rect, 0);
       screen_flush_context(ctx, 0);
-      P("shm redraw rc=%d t=%.0f post=%.1f in2post=%.0f ms\n", prc, now_ms(), now_ms() - t0,
-        last_in_ms < 0 ? -1 : now_ms() - last_in_ms);
+      P("shm redraw rc=%d t=%.0f post=%.1f ms\n", prc, now_ms(), now_ms() - t0);
     }
   }
 
@@ -393,10 +399,8 @@ int main(int argc, char** argv) {
       if (cur[0] != '\0' && strcmp(cur, last) != 0) {
         memcpy(last, cur, sizeof(last));
         int rc = show_frame(path, size, frame, ptr, stride, buf, win, ctx);
-        /* in2post: newest touch dequeued -> this frame posted. The poll wait
-         * before the dequeue is not in it (see age on the input line). */
-        P("redraw rc=%d seq=%.32s read=%.1f swz=%.1f post=%.1f in2post=%.0f ms\n", rc,
-          cur, read_ms, swz_ms, post_ms, last_in_ms < 0 ? -1 : now_ms() - last_in_ms);
+        P("redraw rc=%d seq=%.32s t=%.0f read=%.1f swz=%.1f post=%.1f ms\n", rc,
+          cur, now_ms(), read_ms, swz_ms, post_ms);
       }
       /* ponytail: a 16 ms poll (NOD-29, was 33) wakes even when idle; a
        * shared header with a blocking wait (NOD-28 stage X) replaces it. */
