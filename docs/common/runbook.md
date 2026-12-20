@@ -137,6 +137,16 @@ The payload embeds the pubkey from `~/.q20/id_rsa_q20.pub`; edit
 4. The reflash restores the Oct-era `/accounts/devuser` snapshot — the
    runtime tree AND the boot image are gone each time. Restage (the tar
    push) + `sh run_core.sh boot13` (~10 min) after every reflash.
+5. **The self-heal CAN work clean**: the 12-20 evening restart (payload
+   restored into the carrier BEFORE the reboot, single restart, no
+   second one mid-dance) healed fully: sshd on 2225, v8 finished, all 3
+   jobs re-armed. The job count reads 1 briefly after boot — the re-arm
+   is a delayed background step (~1 min); it settles back to 3. The two
+   earlier failures were probably the compositor still in the carrier at
+   reboot time and/or a restart mid-dance. Rule: always `cat
+   tools/root/ota_info_pps.sh` into the carrier and wait for the 3 jobs
+   BEFORE rebooting. The switchzone fire drops devmode (port 22) on
+   every boot; re-toggle if the door channel is needed.
 
 ## Gotchas (all burned us once)
 
