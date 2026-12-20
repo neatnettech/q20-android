@@ -141,6 +141,13 @@ class Canvas {
 // red/blue swapped.
 bool write_png(const char* path, const Surface& s);
 
+// NOD-29 measurement: hash every row of s and diff against the previous
+// call's row hashes in prev (sized on first use, so the first call reports
+// every row). Writes the changed rows to out as "a-b" ranges joined by ","
+// ("-" when nothing changed; ranges past outLen are dropped) and returns a
+// hash of the whole frame.
+uint32_t diff_rows(const Surface& s, std::vector<uint32_t>& prev, char* out, size_t outLen);
+
 /*
  * Canvas JNI -> engine, for the on-device A7 step (not built yet):
  *   native drawColor(int c)                 -> Canvas::drawColor(c)

@@ -1568,7 +1568,7 @@ static void compositeInto(raster::Surface& out) {
   }
 }
 
-void Surface_unlockCanvasAndPost(JNIEnv*, jclass, jlong, jobject) {
+void Surface_unlockCanvasAndPost(JNIEnv* env, jclass, jlong, jobject) {
   // Composite into a PACKED buffer (stride = w*4) so the RAW/PNG write is a
   // single fwrite: the row-by-row write of the strided screen buffer cost
   // ~130ms per frame on QNX (NOD-29). The screen post gets a memcpy per row.
@@ -1609,6 +1609,23 @@ void Surface_unlockCanvasAndPost(JNIEnv*, jclass, jlong, jobject) {
     if (sShm != MAP_FAILED && sShmSem != SEM_FAILED) {
       memcpy(sShm, s.px, (size_t)gPanel * gPanel * 4);
       sem_post(sShmSem);
+      // The Java uptimeMillis is the ONLY clock the app-side instrumentation
+      // shares (the app's libc clocks are a different epoch); ask the Java.
+      static jclass sClock = NULL;
+      static jmethodID sUptime = NULL;
+      if (sClock == NULL) {
+        sClock = (jclass)env->NewGlobalRef(env->FindClass("android/os/SystemClock"));
+        sUptime = env->GetStaticMethodID(sClock, "uptimeMillis", "()J");
+      }
+      const long long t = (long long)env->CallStaticLongMethod(sClock, sUptime);
+      // NOD-29 measurement only: drop or gate when NOD-29 closes. Rows, not
+      // just a frame hash: the press ripple repaints the button rows every
+      // frame, the counter has its own rows above it. After the sem_post, so
+      // the 1 to 2 ms hash never delays the compositor.
+      static std::vector<uint32_t> sRowHash;
+      char rows[256];
+      const uint32_t hash = raster::diff_rows(s, sRowHash, rows, sizeof(rows));
+      ALOGI("Q20_SHM post t=%lld h=%08x rows=%s", t, (unsigned)hash, rows);
     }
   }
   // Q20_DRAW_RAW: the composite as tightly packed w*h*4 RGBA8888 (stride

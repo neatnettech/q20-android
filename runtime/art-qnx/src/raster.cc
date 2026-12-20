@@ -251,4 +251,36 @@ bool write_png(const char* path, const Surface& s) {
   return ok;
 }
 
+uint32_t diff_rows(const Surface& s, std::vector<uint32_t>& prev, char* out, size_t outLen) {
+  if (prev.size() != (size_t)s.h) prev.assign((size_t)s.h, 0);
+  uint32_t frame = 2166136261u;
+  size_t len = 0;
+  int start = -1;
+  for (int y = 0; y <= s.h; y++) {  // y == h closes a run that reaches the last row
+    bool changed = false;
+    if (y < s.h) {
+      // FNV-1a over 32 bit words: every step is a bijection, so one changed
+      // word always changes the row hash.
+      const uint8_t* row = s.px + (size_t)y * s.stride;
+      uint32_t h = 2166136261u;
+      for (int x = 0; x < s.w; x++) {
+        uint32_t v;
+        memcpy(&v, row + (size_t)x * 4, 4);
+        h = (h ^ v) * 16777619u;
+      }
+      changed = h != prev[y];
+      prev[y] = h;
+      frame = (frame ^ h) * 16777619u;
+    }
+    if (changed && start < 0) start = y;
+    if (!changed && start >= 0) {
+      if (len + 24 < outLen)
+        len += snprintf(out + len, outLen - len, "%s%d-%d", len ? "," : "", start, y - 1);
+      start = -1;
+    }
+  }
+  if (len == 0) snprintf(out, outLen, "-");
+  return frame;
+}
+
 }  // namespace raster

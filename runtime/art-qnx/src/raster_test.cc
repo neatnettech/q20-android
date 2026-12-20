@@ -106,6 +106,23 @@ int main(int argc, char** argv) {
     check_px(s, 2, 2, argb(0xff, 0x80, 0x80, 0x80), 2, "half-white over black");
   }
 
+  printf("diff_rows (NOD-29 changed row ranges between posts):\n");
+  {
+    std::vector<uint8_t> buf(8 * 6 * 4, 0);
+    Surface s{buf.data(), 8, 6, 8 * 4};
+    std::vector<uint32_t> prev;
+    char rows[64];
+    const uint32_t h0 = raster::diff_rows(s, prev, rows, sizeof(rows));
+    check(strcmp(rows, "0-5") == 0, "first frame reports every row");
+    check(raster::diff_rows(s, prev, rows, sizeof(rows)) == h0 && strcmp(rows, "-") == 0,
+          "identical frame: no rows, same hash");
+    buf[1 * 32 + 5] = 9;
+    buf[2 * 32] = 9;
+    buf[5 * 32 + 31] = 9;  // the last row: the run closes past the loop
+    check(raster::diff_rows(s, prev, rows, sizeof(rows)) != h0 && strcmp(rows, "1-2,5-5") == 0,
+          "rows 1, 2, 5 changed: 1-2,5-5 and a new hash");
+  }
+
   printf("clip (fill only inside the clip rect):\n");
   {
     std::vector<uint8_t> buf(10 * 10 * 4);
