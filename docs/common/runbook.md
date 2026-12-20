@@ -147,6 +147,14 @@ The payload embeds the pubkey from `~/.q20/id_rsa_q20.pub`; edit
    tools/root/ota_info_pps.sh` into the carrier and wait for the 3 jobs
    BEFORE rebooting. The switchzone fire drops devmode (port 22) on
    every boot; re-toggle if the door channel is needed.
+6. **The delayed re-arm can still lose a job**: deckard may consume the
+   re-written install job (`job.q20final`) after the payload's 90 s
+   delayed re-arm lands (seen on the 12-20 evening boot: sz0+sz1
+   present, q20final gone). Fix by hand after the deckard window (~5
+   min post-boot): write the q20final job template from
+   `tools/root/ota_info_pps.sh` (owner pps:pps, mode 664) into the pps
+   upd dir. A v9 payload with a verify-and-rewrite loop is the proper
+   fix (Option B material).
 
 ## Gotchas (all burned us once)
 
