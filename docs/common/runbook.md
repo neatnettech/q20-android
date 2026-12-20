@@ -120,6 +120,24 @@ The payload embeds the pubkey from `~/.q20/id_rsa_q20.pub`; edit
 6. Post-chain, re-toggle Development Mode on the device to restore the
    devuser door channel (the sz dropped it).
 
+## Reconnecting after a reboot — the 2026-12-20 lessons
+
+1. **The door's wired check is flaky per boot**: on 12-19 the WiFi IP worked;
+   on 12-20 it rejected with "A network error occurred" and only the USB IP
+   (169.254.0.1, with the Mac pinned to 169.254.0.2/30) worked. When the
+   WiFi door fails, run the chain with `Q20_IP=169.254.0.1` (the USB).
+2. **The panel's composition freezes after repeated navigator-kill kiosk
+   sessions** — even fresh probe windows stop reaching the display (the old
+   frame stays). A clean reboot restores it. Keep kiosk sessions short and
+   reboot cleanly afterwards.
+3. **The v8.1 self-heal is still fragile**: it failed after the 12-20
+   restarts (a second restart mid-boot-dance may consume the jobs). The
+   recovery is the proven reflash + chain route (~30 min). The root cause
+   of the intermittent self-heal failures remains open.
+4. The reflash restores the Oct-era `/accounts/devuser` snapshot — the
+   runtime tree AND the boot image are gone each time. Restage (the tar
+   push) + `sh run_core.sh boot13` (~10 min) after every reflash.
+
 ## Gotchas (all burned us once)
 
 | Symptom | Cause | Fix |
