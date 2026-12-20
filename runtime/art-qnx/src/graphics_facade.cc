@@ -1568,7 +1568,7 @@ static void compositeInto(raster::Surface& out) {
   }
 }
 
-void Surface_unlockCanvasAndPost(JNIEnv*, jclass, jlong, jobject) {
+void Surface_unlockCanvasAndPost(JNIEnv* env, jclass, jlong, jobject) {
   // Composite into a PACKED buffer (stride = w*4) so the RAW/PNG write is a
   // single fwrite: the row-by-row write of the strided screen buffer cost
   // ~130ms per frame on QNX (NOD-29). The screen post gets a memcpy per row.
@@ -1609,9 +1609,15 @@ void Surface_unlockCanvasAndPost(JNIEnv*, jclass, jlong, jobject) {
     if (sShm != MAP_FAILED && sShmSem != SEM_FAILED) {
       memcpy(sShm, s.px, (size_t)gPanel * gPanel * 4);
       sem_post(sShmSem);
-      struct timespec ts;
-      clock_gettime(CLOCK_MONOTONIC, &ts);
-      ALOGI("Q20_SHM post t=%lld", (long long)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000));
+      // The Java uptimeMillis is the ONLY clock the app-side instrumentation
+      // shares (the app's libc clocks are a different epoch); ask the Java.
+      static jclass sClock = NULL;
+      static jmethodID sUptime = NULL;
+      if (sClock == NULL) {
+        sClock = (jclass)env->NewGlobalRef(env->FindClass("android/os/SystemClock"));
+        sUptime = env->GetStaticMethodID(sClock, "uptimeMillis", "()J");
+      }
+      ALOGI("Q20_SHM post t=%lld", (long long)env->CallStaticLongMethod(sClock, sUptime));
     }
   }
   // Q20_DRAW_RAW: the composite as tightly packed w*h*4 RGBA8888 (stride

@@ -58,7 +58,7 @@
  * each redraw line can say how long after the input its frame was posted. */
 static double now_ms(void) {
   struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
+  clock_gettime(CLOCK_REALTIME, &ts);  // matches the app's Java uptimeMillis (1.79e12)
   return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
 }
 static double last_in_ms = -1;

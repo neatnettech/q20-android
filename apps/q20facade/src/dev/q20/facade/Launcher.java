@@ -925,7 +925,8 @@ public final class Launcher {
             sTouching = kind != 2;
             touch(sDownTime, now, kind == 0 ? MotionEvent.ACTION_DOWN
                     : kind == 1 ? MotionEvent.ACTION_MOVE : MotionEvent.ACTION_UP, x, y);
-            if (kind != 1) System.out.println("facade: touch " + (kind == 0 ? "down" : "up") + " " + x + "," + y);
+            if (kind != 1) System.out.println("facade: touch " + (kind == 0 ? "down" : "up") + " " + x + "," + y
+                    + " t=" + now + " m=" + System.nanoTime() / 1000000);
             sLogNextFrame |= kind == 2;
         }
         long t0 = SystemClock.uptimeMillis();
