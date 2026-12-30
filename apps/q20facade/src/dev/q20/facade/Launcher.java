@@ -900,26 +900,23 @@ public final class Launcher {
     // lays out when a view asked and draws when anything is dirty. Between
     // ticks the looper runs the app's own posted work: clicks, focus, animator
     // frames (Choreographer on Handler timing, device/build.prop).
-    // NOD-29: bisect the tap->frame stall. Poll the top window's ViewRootImpl
-    // traversal flag + the Choreographer frame flag and print transitions
-    // (uptimeMillis - the same base as the native post). 0->1 = scheduleTraversals,
-    // 1->0 = doTraversal done. Both sitting at 1 for the stall's duration =
-    // vsync-starved; a late 0->1 = the invalidate path is the stall.
-    static boolean sLastTs, sLastFs;
+    // NOD-36 probe: why a keystroke's invalidate waits for the cursor blink.
+    // Dirty set but no traversal = invalidateRectOnScreen refused (mWillDrawSoon);
+    // dirty never set = the invalidate stopped below the ViewRootImpl.
+    static String sLastTrav = "";
     static void pollTraversal() throws Exception {
         Object root = rootFor(topWindow());
         if (root == null) return;
-        boolean ts = ((Boolean) get(root, "mTraversalScheduled")).booleanValue();
         Object ch = Class.forName("android.view.Choreographer").getMethod("getInstance").invoke(null);
-        boolean fs = ((Boolean) get(ch, "mFrameScheduled")).booleanValue();
-        if (ts != sLastTs || fs != sLastFs) {
-            System.out.println("facade: trav " + (sLastTs ? 1 : 0) + "->" + (ts ? 1 : 0)
-                    + " frame " + (sLastFs ? 1 : 0) + "->" + (fs ? 1 : 0)
-                    + " t=" + SystemClock.uptimeMillis());
-            sLastTs = ts;
-            sLastFs = fs;
+        String s = "trav=" + bit(get(root, "mTraversalScheduled")) + " frame=" + bit(get(ch, "mFrameScheduled"))
+                + " willDraw=" + bit(get(root, "mWillDrawSoon")) + " anim=" + bit(get(root, "mIsAnimating"))
+                + " layoutReq=" + bit(get(root, "mLayoutRequested")) + " dirty=" + get(root, "mDirty");
+        if (!s.equals(sLastTrav)) {
+            System.out.println("facade: " + s + " t=" + SystemClock.uptimeMillis());
+            sLastTrav = s;
         }
     }
+    static int bit(Object b) { return ((Boolean) b).booleanValue() ? 1 : 0; }
 
     static void live() {
         System.out.println("facade: live loop - touch the app");
